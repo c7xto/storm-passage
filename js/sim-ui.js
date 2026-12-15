@@ -98,6 +98,7 @@ const CSS = `
             z-index: 8; pointer-events: none; opacity: 0; }
   #hint { left: 50%; transform: translateX(-50%); top: 1.2rem; font-size: 0.75rem; opacity: 0.65; pointer-events: none; }
   html.reel #hint { display: none; }
+  @media (hover: none), (max-width: 700px) { #hint { display: none; } }
 `;
 
 export function initSimUI(SIM, qs) {
