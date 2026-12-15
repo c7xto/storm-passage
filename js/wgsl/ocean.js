@@ -26,15 +26,6 @@ fn vnoise3(p: vec3f) -> f32 {
   let b = mix(mix(h3(i + vec3i(0, 0, 1)), h3(i + vec3i(1, 0, 1)), u.x), mix(h3(i + vec3i(0, 1, 1)), h3(i + vec3i(1, 1, 1)), u.x), u.y);
   return mix(a, b, u.z);
 }
-fn covField(xz: vec2f) -> f32 {
-  let cs = F.windP[1];
-  let t = F.cloudP.w;
-  var q = xz * cs.x + vec2f(t * 0.004, t * 0.0012);
-  q += vec2f(gnoise(q * 0.31 + vec2f(1.7, 9.2)), gnoise(q * 0.31 + vec2f(8.3, 2.8))) * cs.w;
-  var c = gnoise(q * vec2f(1.0, cs.y)) * 0.62 + gnoise(q * 2.07 + vec2f(5.1, 1.9)) * 0.30 + gnoise(q * 4.3 + vec2f(2.2, 7.4)) * 0.14;
-  c += gnoise(xz * 0.045 + vec2f(3.1, 1.3)) * 0.45;   // large-scale clustering
-  return c + 0.5;
-}
 // dimensionless density 0..1 at p (km, y = altitude)
 fn cloudDensity(p: vec3f, cov: f32, detail: bool) -> f32 {
   let hgt = (p.y - F.vcl.y) / (F.vcl.z - F.vcl.y);
@@ -119,6 +110,21 @@ struct VO { @builtin(position) pos: vec4f, @location(0) ndc: vec2f };
   o.ndc = p;
   return o;
 }
+// night sky: a few thousand stars of varied brightness and colour, twinkling near the horizon
+fn starH(c: vec2f) -> f32 { return fract(sin(dot(c, vec2f(127.1, 311.7))) * 43758.5453); }
+fn stars(d: vec3f) -> vec3f {
+  if (F.night.x < 0.01 || d.y < 0.0) { return vec3f(0.0); }
+  let uv = vec2f(atan2(d.z, d.x) / 6.2831853 + 0.5, asin(clamp(d.y, -1.0, 1.0)) / 3.14159265 + 0.5) * vec2f(1600.0, 800.0);
+  let c = floor(uv);
+  let h = starH(c);
+  if (h < 0.982) { return vec3f(0.0); }
+  let off = vec2f(starH(c + 17.0), starH(c + 31.0)) - 0.5;
+  let r = length(fract(uv) - 0.5 - off * 0.6);
+  let mag = pow(fract(h * 97.3), 8.0) * 6.0 + 0.15;
+  let tw = 1.0 + 0.5 * sin(F.camPos.w * (3.0 + 9.0 * fract(h * 53.0)) + h * 80.0) * (1.0 - smoothstep(0.0, 0.3, d.y));
+  let col = mix(vec3f(0.75, 0.82, 1.0), vec3f(1.0, 0.88, 0.7), fract(h * 13.7));
+  return col * mag * tw * smoothstep(0.32, 0.05, r) * smoothstep(0.0, 0.12, d.y) * F.night.x * 0.06;
+}
 @fragment fn fs(in: VO) -> @location(0) vec4f {
   let dir = normalize(F.camFwd.xyz + in.ndc.x * F.camRight.xyz + in.ndc.y * F.camUp.xyz);
   let pixAng = 2.0 * length(F.camUp.xyz) * F.screen.w;
@@ -134,11 +140,11 @@ struct VO { @builtin(position) pos: vec4f, @location(0) ndc: vec2f };
   var sunT = 1.0;
   if (F.vcl.x > 0.5) {
     let v = volClouds(d2, in.pos.xy);
-    let L = skyAtmo(d2) * v.a + v.rgb + sunDisk(dir) * v.a;
+    let L = skyAtmo(d2) * v.a + v.rgb + (sunDisk(dir) + stars(dir)) * v.a;
     return vec4f(L, 1.0);
   }
   let cl = cloudLayers(d2, pixAng, aa, &sunT);
-  let L = skyAtmo(d2) * (1.0 - cl.a) + cl.rgb + sunDisk(dir) * sunT;
+  let L = skyAtmo(d2) * (1.0 - cl.a) + cl.rgb + sunDisk(dir) * sunT + stars(dir) * (1.0 - cl.a);
   return vec4f(L, 1.0);
 }
 `;
@@ -236,6 +242,35 @@ fn foamPattern(xz: vec2f, t: f32) -> f32 {
   return a * 0.78 + b * 0.22;
 }
 
+// ship shadow: how far the ray towards the sun runs through the hull or the bridge block (soft edge)
+fn slab(o: vec3f, d: vec3f, lo: vec3f, hi: vec3f) -> f32 {
+  let inv = 1.0 / select(d, vec3f(1e-6), abs(d) < vec3f(1e-6));
+  let t0 = (lo - o) * inv; let t1 = (hi - o) * inv;
+  let tn = max(max(min(t0.x, t1.x), min(t0.y, t1.y)), max(min(t0.z, t1.z), 0.0));
+  let tf = min(min(max(t0.x, t1.x), max(t0.y, t1.y)), max(t0.z, t1.z));
+  return max(tf - tn, 0.0);
+}
+fn shipShade(xz: vec2f) -> vec2f {
+  let hl = F.shipP2.x; let hb = F.shipP2.y;
+  if (hl <= 0.0) { return vec2f(1.0, 0.0); }
+  let f = F.shipP.zw; let pp = vec2f(-f.y, f.x);
+  let d = xz - F.shipP.xy;
+  let o = vec3f(dot(d, f), 0.0, dot(d, pp));
+  let L = F.sunDir.xyz;
+  let ld = vec3f(dot(L.xz, f), L.y, dot(L.xz, pp));
+  var thick = 0.0;
+  if (L.y > 0.02 && length(d) < hl * 6.0) {
+    thick = slab(o, ld, vec3f(-hl, 0.0, -hb * 0.95), vec3f(hl * 0.92, 4.5, hb * 0.95))
+          + slab(o, ld, vec3f(hl * 0.2, 4.5, -hb * 0.85), vec3f(hl * 0.72, 15.0, hb * 0.85));
+  }
+  // thin foam line where the sea slaps along the hull
+  // waterplane: full beam aft, narrowing to the stem over the forward third
+  let fu = clamp((o.x - hl * 0.3) / (hl * 0.62), 0.0, 1.0);
+  let halfB = hb * 0.9 * sqrt(max(1.0 - fu * fu, 0.0));
+  let out = max(abs(o.z) - halfB, max(o.x - hl * 0.92, -o.x - hl * 0.97));
+  let band = (1.0 - smoothstep(0.0, 1.8, out)) * step(-0.3, out);
+  return vec2f(1.0 - 0.92 * smoothstep(0.0, 2.5, thick), band);
+}
 @fragment fn fs(in: VSOut) -> @location(0) vec4f {
   let xz = in.xz;
   var s = vec2f(0.0);
@@ -289,7 +324,8 @@ fn foamPattern(xz: vec2f, t: f32) -> f32 {
   cov += aa * min(1.0, 0.03 / max(max(aa.x, aa.y), 1e-8));
   let J = (1.0 + jxx) * (1.0 + jzz) - jxz * jxz;
 
-  let sunE = sunIlluminance() * sunVis[0];
+  let shp = shipShade(xz);
+  let sunE = sunIlluminance() * select(sunVis[0], cloudShadow(vec3f(xz.x, 0.0, xz.y)), F.vcl.x > 0.5) * shp.x;
   let skyUp = textureSampleLevel(envCube, sampC, vec3f(0.0, 1.0, 0.0), ENV_MAXMIP).rgb;
   // average radiance of the whole upper hemisphere (incl. the bright horizon band)
   let skyHemi = skyUp * 0.4 + 0.15 * (
@@ -366,6 +402,7 @@ fn foamPattern(xz: vec2f, t: f32) -> f32 {
   let young = exp(-wt.b / 22.0);
   let trailFoam = smoothstep(0.7, 1.0, trail * (0.25 + 1.0 * rag)) * (0.05 + 0.32 * young);
   cover = max(cover, wFresh * 1.3 + trailFoam);
+  cover = max(cover, shp.y * (0.25 + 0.6 * rag) * smoothstep(0.35, 0.7, rag + 0.25));
   // rain hitting the sea: tiny short-lived splash specks
   if (F.storm.y > 0.01) {
     let rs = textureSample(foamTex, sampR, xz * 0.7 + vec2f(F.storm.w * 0.37, F.storm.w * -0.29)).r;

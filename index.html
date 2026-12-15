@@ -23,6 +23,10 @@
   #panel input { width: 110px; accent-color: #e2a04e; }
   #panel output { text-align: right; font-variant-numeric: tabular-nums; opacity: .8; }
   #err { position: fixed; inset: 0; z-index: 6; display: none; padding: 40px; color: #f88; font: 16px system-ui; white-space: pre-wrap; background: #000; }
+  #err.poster { display: grid !important; place-items: end start; padding: 0; color: #e8eef3;
+                background: linear-gradient(180deg, #0000 40%, #000c), url(assets/poster.jpg) center / cover; }
+  #err.poster .card { margin: 28px; max-width: 34rem; padding: 20px 24px; border-radius: 14px; background: #0b1218cc; backdrop-filter: blur(8px); white-space: normal; line-height: 1.5; }
+  #err.poster b { display: block; font: 700 22px/1.2 system-ui, sans-serif; margin-bottom: 8px; }
   #bar { position: fixed; left: 0; right: 0; bottom: 21%; display: none; justify-content: center; gap: 2.2vw; align-items: center;
          font: 500 1.55vw/1 "Segoe UI", system-ui, sans-serif; color: #ffffffa8; text-shadow: 0 1px 3px #0008; pointer-events: none; }
   #bar b { color: #fffffff0; font-weight: 600; margin-left: .5vw; }

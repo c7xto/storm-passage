@@ -93,6 +93,33 @@ fn rockNoise(p: vec3f) -> f32 {
   return a + b;
 }
 
+fn h22(p: vec2f) -> vec2f {
+  var q = fract(p * vec2f(0.1031, 0.1030));
+  q += dot(q, q.yx + 33.33);
+  return fract((q.xx + q.yx) * q.xy);
+}
+// One octave of tree crowns: Worley cells, each a dome. Returns (dome slope x, dome slope z, gap AO, per-tree random).
+fn crowns(p: vec2f, s: f32) -> vec4f {
+  let g = floor(p / s);
+  var best = vec3f(1e9, 0.0, 0.0); var second = 1e9; var id = 0.0;
+  for (var j = -1; j <= 1; j++) {
+    for (var i = -1; i <= 1; i++) {
+      let c = g + vec2f(f32(i), f32(j));
+      let r = h22(c);
+      let fp = (c + 0.15 + 0.7 * r) * s;
+      let d = p - fp;
+      let dd = dot(d, d);
+      if (dd < best.x) { second = best.x; best = vec3f(dd, d); id = fract(r.x * 7.3 + r.y * 3.1); }
+      else if (dd < second) { second = dd; }
+    }
+  }
+  let rad = s * 0.62;
+  let u = best.yz / rad;                              // position on the crown, 0 at its top
+  let gap = sqrt(second) - sqrt(best.x);              // distance to the next crown's border
+  // soft dome shading only: brighter tops, darker where crowns meet (no hard cell border)
+  let ao = mix(0.55, 1.0, smoothstep(0.0, 0.5 * s, gap)) * (1.0 - 0.3 * smoothstep(0.3, 1.2, length(u)));
+  return vec4f(u * (0.7 + 0.6 * id), ao, id);
+}
 fn hue(c: vec3f) -> vec2f {   // (hue 0..1, saturation)
   let mx = max(c.r, max(c.g, c.b)); let mn = min(c.r, min(c.g, c.b));
   let d = mx - mn;
@@ -144,7 +171,8 @@ fn hue(c: vec3f) -> vec2f {   // (hue 0..1, saturation)
     // island terrain: wet rock at the waterline, sand on gentle shores, forest on slopes, rock on steep faces
     let wp = in.rel + F.camPos.xyz;
     let n = rockNoise(wp);
-    let rock = vec3f(0.15, 0.14, 0.12) * (0.6 + 0.8 * smoothstep(-0.6, 0.8, n));
+    var rock = vec3f(0.11, 0.105, 0.09) * (0.6 + 0.8 * smoothstep(-0.6, 0.8, n));
+    rock = mix(rock, vec3f(0.05, 0.06, 0.03), smoothstep(0.35, 0.6, N.y + n * 0.1) * 0.7);   // moss and scrub on ledges
     let canopy = gnoise(wp.xz * 0.09) * 0.6 + gnoise(wp.xz * 0.31 + vec2f(5.1, 2.7)) * 0.4;
     let patchN = gnoise(wp.xz * 0.004 + vec2f(1.7, 9.2));
     var forest = mix(vec3f(0.022, 0.04, 0.014), vec3f(0.06, 0.075, 0.025), smoothstep(-0.4, 0.6, patchN));
@@ -152,13 +180,42 @@ fn hue(c: vec3f) -> vec2f {   // (hue 0..1, saturation)
     let grassy = mix(vec3f(0.09, 0.1, 0.04), vec3f(0.16, 0.14, 0.07), smoothstep(-0.3, 0.7, patchN));
     let sand = vec3f(0.46, 0.40, 0.29) * (0.85 + 0.2 * n);
     let up = N.y;
-    let veg = smoothstep(0.62, 0.8, up + n * 0.08) * (1.0 - smoothstep(220.0, 420.0, wp.y + n * 40.0));
+    let veg = smoothstep(0.5, 0.72, up + n * 0.08) * (1.0 - smoothstep(220.0, 420.0, wp.y + n * 40.0));
     var t = mix(rock, mix(forest, grassy, smoothstep(140.0, 260.0, wp.y + n * 30.0)), veg);
     let beach = (1.0 - smoothstep(2.5, 7.0, wp.y + n * 2.5)) * smoothstep(0.8, 0.93, up);
     t = mix(t, sand, beach);
     t *= mix(0.45, 1.0, smoothstep(-0.5, 1.8, wp.y));       // wet, dark at the waterline
     albedo = t;
     rough = mix(0.95, 0.5, 1.0 - smoothstep(-0.5, 1.2, wp.y));
+    // tree crowns: big crowns with smaller ones between, each lit as a dome, dark gaps, colour per tree.
+    // Fades to the average look once a crown is smaller than a few pixels.
+    let wood = veg * (1.0 - smoothstep(150.0, 260.0, wp.y + n * 30.0)) * (1.0 - beach) * smoothstep(3.0, 9.0, wp.y);
+    let fw = length(fwidth(wp.xz));
+    if (wood > 0.01) {
+      let warp = vec2f(gnoise(wp.xz * 0.045), gnoise(wp.xz * 0.045 + vec2f(4.2, 8.1))) * 7.0;
+      let cA = crowns(wp.xz + warp, 9.0);
+      let cB = crowns(wp.xz * 1.0 + warp * 0.6 + vec2f(3.7, 1.3), 4.0);
+      let leafN = gnoise(wp.xz * 1.7) * 0.5 + gnoise(wp.xz * 3.9 + vec2f(2.0, 5.0)) * 0.25;
+      let wA = 1.0 - smoothstep(1.5, 4.5, fw);
+      let wB = 1.0 - smoothstep(0.7, 2.0, fw);
+      let tilt = (cA.xy * wA + cB.xy * wB * 0.5) * 0.12;
+      let clump = gnoise(wp.xz * 0.16 + warp * 0.05) * 0.6 + gnoise(wp.xz * 0.42) * 0.4;
+      let ao = mix(1.0, 0.55 + 0.55 * smoothstep(-0.55, 0.55, clump), wA) * (1.0 + 0.2 * leafN * wB);
+      // per-tree colour: deep green, olive, blue-green, the odd yellow-green or autumn-dull crown
+      var leaf = mix(vec3f(0.016, 0.038, 0.010), vec3f(0.046, 0.074, 0.016), smoothstep(0.1, 0.7, cA.w));
+      leaf = mix(leaf, vec3f(0.024, 0.048, 0.034), smoothstep(0.55, 0.6, fract(cA.w * 3.7)) * 0.7);
+      leaf = mix(leaf, vec3f(0.085, 0.090, 0.032), smoothstep(0.9, 0.97, cA.w));
+      leaf = mix(leaf, leaf * vec3f(1.15, 1.1, 0.9), cB.w * 0.5);
+      let leafAvg = vec3f(0.030, 0.056, 0.014);
+      var lc = mix(leafAvg, leaf, wA) * (0.75 + 0.5 * smoothstep(-0.4, 0.6, patchN));
+      albedo = mix(albedo, lc * ao, wood);
+      // crown normal: the dome slope laid on the terrain normal
+      let T1 = normalize(cross(N, vec3f(0.0, 0.0, 1.0)));
+      let B1 = cross(T1, N);
+      let Nc = normalize(N - T1 * tilt.x - B1 * tilt.y);
+      N = normalize(mix(N, Nc, wood));
+      rough = mix(rough, 0.9, wood);
+    }
   } else if (M.p.y > 0.5) {
     // cliffs: layered rock with lighter weathered ledges and darker wet streaks
     let wp = in.rel + F.camPos.xyz;
@@ -172,7 +229,7 @@ fn hue(c: vec3f) -> vec2f {   // (hue 0..1, saturation)
   let NdV = max(dot(N, V), 1e-3);
   var sh = 1.0;
   if (M.p.x > 0.5) { sh = shadowAt(in.ls, NdL); }
-  let sunE = sunIlluminance() * sunVis[0] * sh;
+  let sunE = sunIlluminance() * select(sunVis[0], cloudShadow(in.rel + F.camPos.xyz), F.vcl.x > 0.5) * sh;
   let F0 = mix(vec3f(0.04), albedo, metal);
   let H = normalize(V + L);
   let NdH = max(dot(N, H), 0.0);
@@ -212,12 +269,198 @@ fn hue(c: vec3f) -> vec2f {   // (hue 0..1, saturation)
   col = col * T + fogCol * (1.0 - T);
   if (M.p.w > 0.0) {
     let wy = in.rel.y + F.camPos.y;
-    let m = (1.0 - exp(-max(dist - 250.0, 0.0) * M.p.w * 0.001)) * exp(-max(wy, 0.0) / 140.0);
+    let m = (1.0 - exp(-max(dist - 700.0, 0.0) * M.p.w * 0.001)) * exp(-max(wy, 0.0) / 140.0);
     col = mix(col, fogCol * 1.05, clamp(m, 0.0, 0.96));
   }
   return vec4f(col, 1.0);
 }
 
+// ---- island trees: one camera-facing card per tree, shaded as a 3D crown ----
+struct TO {
+  @builtin(position) pos: vec4f,
+  @location(0) rel: vec3f,
+  @location(1) q: vec2f,        // metres: x across the card, y above the ground
+  @location(2) info: vec4f,     // half width, height, type, random
+  @location(3) right: vec3f,
+};
+const TREE_FAR: f32 = 3200.0;
+@vertex fn vsTree(@builtin(vertex_index) vi: u32, @location(0) t: vec4f) -> TO {
+  var o: TO;
+  let ty = floor(t.w); let sd = fract(t.w);
+  var h = 9.0 + 7.0 * sd; var w = 0.42 * h;
+  if (ty > 1.5) { h = 8.0 + 7.0 * sd; w = 0.5 * h; } else if (ty > 0.5) { h = 12.0 + 11.0 * sd; w = 0.21 * h; }
+  let rel0 = t.xyz - F.camPos.xyz;
+  let d = length(rel0.xz);
+  let tc = normalize(-rel0.xz + vec2f(1e-4, 0.0));
+  let right = vec3f(tc.y, 0.0, -tc.x);
+  var c = array<vec2f, 6>(vec2f(-1.0, 0.0), vec2f(1.0, 0.0), vec2f(1.0, 1.0), vec2f(-1.0, 0.0), vec2f(1.0, 1.0), vec2f(-1.0, 1.0));
+  let k = c[vi];
+  let sway = sin(F.camPos.w * (1.1 + 0.4 * sd) + sd * 40.0) * 0.012 * F.windP[0].z * k.y * k.y;
+  var p = t.xyz + right * k.x * w + vec3f(0.0, k.y * h, 0.0) + vec3f(F.windP[0].x, 0.0, F.windP[0].y) * sway;
+  o.rel = p - F.camPos.xyz;
+  o.pos = F.viewProj * vec4f(o.rel, 1.0);
+  if (d > TREE_FAR) { o.pos = vec4f(0.0, 0.0, -1.0, 1.0); }
+  o.q = vec2f(k.x * w, k.y * h);
+  o.info = vec4f(w, h, ty, sd);
+  o.right = right;
+  return o;
+}
+@fragment fn fsTree(in: TO) -> @location(0) vec4f {
+  let w = in.info.x; let h = in.info.y; let ty = in.info.z; let sd = in.info.w;
+  let p = in.q;
+  var sdf = -1.0;                 // > 0 inside the tree
+  var n = vec3f(0.0, 0.0, 1.0);   // card space: x right, y up, z towards the camera
+  var leaf = vec3f(0.035, 0.058, 0.018);
+  var trunk = 0.0;
+  var ao = 1.0;
+  let bump = vec2f(gnoise(p * 1.6 + sd * 50.0), gnoise(p * 1.6 + vec2f(sd * 50.0 + 7.0, 3.0))) + 0.5 * vec2f(gnoise(p * 4.1 + sd * 9.0), gnoise(p * 4.1 + vec2f(2.0, sd * 9.0)));
+  if (ty < 0.5) {
+    // broadleaf: a main crown and two side lobes, lumpy edges, leaf clumps with shadowed pockets, sky holes
+    let s1 = fract(sd * 5.3); let s2 = fract(sd * 11.7);
+    var cs = array<vec2f, 3>(vec2f(0.0, 0.64 * h), vec2f(-0.42 * w, (0.48 + 0.1 * s1) * h), vec2f(0.42 * w, (0.5 + 0.1 * s2) * h));
+    var rs = array<vec2f, 3>(vec2f(0.72 * w, 0.32 * h), vec2f((0.45 + 0.15 * s1) * w, 0.24 * h), vec2f((0.45 + 0.15 * s2) * w, 0.24 * h));
+    var e = 9.0; var u = vec2f(0.0);
+    for (var i = 0; i < 3; i++) {
+      let c = p - cs[i];
+      let ang = atan2(c.y, c.x);
+      let rr = 1.0 + 0.16 * gnoise(vec2f(ang * 2.7 + sd * 20.0 + f32(i) * 5.0, sd * 7.0)) + 0.1 * gnoise(p * 0.9 + sd * 31.0);
+      let ei = length(c / rs[i]) / rr;
+      if (ei < e) { e = ei; u = c / (rs[i] * rr); }
+    }
+    let clumps = gnoise(p * 0.75 + sd * 17.0) * 0.6 + gnoise(p * 1.9 + sd * 3.0) * 0.4;
+    let hole = smoothstep(0.6, 1.0, e) * smoothstep(0.05, 0.4, gnoise(p * 1.1 + sd * 13.0));
+    sdf = (1.0 - e) * 0.3 * h - hole * 1.5;
+    n = vec3f(u.x, u.y, sqrt(max(0.0, 1.0 - dot(u, u))) + 0.2);
+    ao = mix(0.45, 1.0, smoothstep(-0.8, 0.6, u.y)) * (0.55 + 0.45 * smoothstep(-0.45, 0.35, clumps));
+    leaf = mix(vec3f(0.028, 0.050, 0.015), vec3f(0.060, 0.075, 0.022), sd) * (0.85 + 0.3 * fract(sd * 9.7));
+  } else if (ty < 1.5) {
+    // conifer: cone with branch tiers
+    let y = (p.y - 0.1 * h) / (0.9 * h);
+    let tier = fract(y * (6.0 + 3.0 * sd) + sd * 3.0);
+    let wc = w * (1.0 - y) * (0.72 + 0.28 * tier) * (1.0 + 0.1 * bump.x);
+    sdf = min(wc - abs(p.x), min(p.y - 0.1 * h, h - p.y) * 0.5);
+    let nx = clamp(p.x / max(wc, 0.1), -1.0, 1.0);
+    n = vec3f(nx, 0.45 - 0.5 * tier, sqrt(max(0.0, 1.0 - nx * nx)));
+    ao = mix(0.45, 1.0, tier) * mix(0.7, 1.0, y);
+    leaf = mix(vec3f(0.016, 0.034, 0.024), vec3f(0.030, 0.048, 0.026), sd);
+  } else {
+    // palm: leaning trunk with a star of drooping fronds
+    let lean = (sd - 0.5) * 0.06;
+    let top = vec2f(lean * h * h * 0.5, 0.9 * h);
+    let dd = p - top;
+    let ang = atan2(dd.y, dd.x);
+    let fr = pow(abs(cos(ang * 3.5 + sd * 9.0)), 3.0);
+    let r = length(dd * vec2f(1.0, select(1.0, 2.2, dd.y > 0.0)));
+    sdf = (w * (0.25 + 0.75 * fr) - r) * 0.5;
+    n = vec3f(dd.x / w, 0.5, 0.6);
+    ao = mix(0.55, 1.0, fr);
+    leaf = mix(vec3f(0.060, 0.070, 0.020), vec3f(0.080, 0.078, 0.028), sd);
+    let tx = p.x - lean * p.y * p.y * 0.5 / max(h, 1.0) * h;
+    let tw = 0.22 + 0.06 * (1.0 - p.y / h);
+    if (p.y < 0.9 * h && abs(tx) < tw) { trunk = 1.0; sdf = max(sdf, (tw - abs(tx)) * 4.0); }
+  }
+  if (ty < 1.5) {
+    let tw = h * 0.025 * (1.3 - p.y / h);
+    if (p.y < 0.45 * h && abs(p.x) < tw) { trunk = 1.0; sdf = max(sdf, (tw - abs(p.x)) * 4.0); }
+  }
+  // coverage with a soft edge one pixel wide; dissolve far trees into the canopy shading
+  let dist = length(in.rel);
+  var a = clamp(sdf / max(fwidth(sdf), 1e-4) + 0.5, 0.0, 1.0);
+  a *= 1.0 - smoothstep(TREE_FAR * 0.72, TREE_FAR, dist);
+  if (a < 0.02) { discard; }
+  n = normalize(vec3f(n.xy + bump * 0.5 * (1.0 - trunk), n.z));
+  let V = -in.rel / dist;
+  let toCam = normalize(vec3f(V.x, 0.0, V.z));
+  let N = normalize(in.right * n.x + vec3f(0.0, 1.0, 0.0) * n.y + toCam * n.z);
+  let L = F.sunDir.xyz;
+  let albedo = mix(leaf, vec3f(0.06, 0.05, 0.04), trunk);
+  let sunE = sunIlluminance() * select(sunVis[0], cloudShadow(in.rel + F.camPos.xyz), F.vcl.x > 0.5);
+  let wrap = max(dot(N, L) * 0.7 + 0.3, 0.0);
+  let trans = pow(max(dot(L, -V), 0.0), 4.0) * 0.45 * (1.0 - trunk);
+  let irr = textureSampleLevel(envCube, sampC, N, ENV_MAXMIP).rgb;
+  var col = albedo / PI * sunE * (wrap + trans) * mix(0.75, 1.0, ao) + albedo * irr * ao * 1.1;
+  let T = exp(-max(F.fogExt.rgb, vec3f(F.fogExt.w)) * dist);
+  let fogCol = skyAtmo(normalize(vec3f(-V.x, 0.002, -V.z)));
+  col = col * T + fogCol * (1.0 - T);
+  if (M.p.w > 0.0) {
+    let wy = in.rel.y + F.camPos.y;
+    let m = (1.0 - exp(-max(dist - 700.0, 0.0) * M.p.w * 0.001)) * exp(-max(wy, 0.0) / 140.0);
+    col = mix(col, fogCol * 1.05, clamp(m, 0.0, 0.96));
+  }
+  return vec4f(col, a);
+}
+// ---- spray: soft lit sheets of droplets ----
+struct PO {
+  @builtin(position) pos: vec4f,
+  @location(0) rel: vec3f,
+  @location(1) uv: vec2f,
+  @location(2) a: vec2f,     // alpha, random
+};
+@vertex fn vsSpray(@builtin(vertex_index) vi: u32, @location(0) ps: vec4f, @location(1) pa: vec4f) -> PO {
+  var o: PO;
+  var c = array<vec2f, 6>(vec2f(-1.0, -1.0), vec2f(1.0, -1.0), vec2f(1.0, 1.0), vec2f(-1.0, -1.0), vec2f(1.0, 1.0), vec2f(-1.0, 1.0));
+  let k = c[vi];
+  var R = normalize(F.camRight.xyz) * ps.w; var U = normalize(F.camUp.xyz) * ps.w;
+  var hv = vec3f(pa.z, 0.0, pa.w);
+  var base = ps.xyz;
+  let refl = pa.y > 19.5;
+  if (refl) { R *= 0.3; U *= 2.5; hv = vec3f(0.0); }   // a light's reflection: a tall flickering streak
+  if (dot(hv, hv) > 0.01) {
+    // spindrift: a low streak along the wind
+    let toCam = normalize(F.camPos.xyz - ps.xyz);
+    let a = normalize(hv);
+    R = a * ps.w * (1.0 + length(hv) * 0.12);
+    U = normalize(cross(a, toCam)) * ps.w * 0.35;
+  }
+  o.rel = base - F.camPos.xyz + R * k.x + U * k.y;
+  o.pos = F.viewProj * vec4f(o.rel, 1.0);
+  if (refl) {
+    // drawn at the mirror image below the surface, but at the depth of the water in front of it
+    let wpt = vec3f(base.x, 0.0, base.z);
+    let wr = wpt + (F.camPos.xyz - wpt) * 0.04 - F.camPos.xyz;
+    let wc = F.viewProj * vec4f(wr, 1.0);
+    o.pos.z = o.pos.w * clamp(wc.z / wc.w, 0.0, 1.0);
+  }
+  o.uv = k;
+  o.a = pa.xy;
+  return o;
+}
+fn lightCol(i: f32) -> vec3f {
+  if (i < 0.5) { return vec3f(1.0, 0.93, 0.8); }
+  if (i < 1.5) { return vec3f(1.0, 0.07, 0.04); }
+  if (i < 2.5) { return vec3f(0.08, 1.0, 0.35); }
+  return vec3f(0.85, 0.9, 1.0);
+}
+@fragment fn fsSpray(in: PO) -> @location(0) vec4f {
+  let r2 = dot(in.uv, in.uv);
+  if (r2 > 1.0) { discard; }
+  if (in.a.y > 9.5) {
+    // ship lights (additive: alpha 0). 10+ = the lamp and its halo, 20+ = its reflection on the sea
+    let refl = in.a.y > 19.5;
+    let lc = lightCol(select(in.a.y - 10.0, in.a.y - 20.0, refl));
+    var g = exp(-r2 * 60.0) * 12.0 + exp(-r2 * 7.0) * 0.5;
+    if (refl) {
+      let fl = 0.5 + 0.5 * gnoise(vec2f(in.uv.y * 9.0 - F.camPos.w * 2.0, in.a.y));
+      g = exp(-in.uv.x * in.uv.x * 10.0) * (1.0 - abs(in.uv.y)) * fl * 0.9;
+    }
+    return vec4f(lc * g * in.a.x * 3.0, 0.0);
+  }
+  let clump = gnoise(in.uv * 2.3 + in.a.y * 40.0) * 0.6 + gnoise(in.uv * 5.1 + in.a.y * 17.0) * 0.4;
+  let a = in.a.x * (1.0 - r2) * (1.0 - r2) * smoothstep(-0.35, 0.45, clump);
+  if (a < 0.003) { discard; }
+  let dist = length(in.rel);
+  let V = -in.rel / dist;
+  let L = F.sunDir.xyz;
+  let sunE = sunIlluminance() * sunVis[0];
+  // droplets scatter strongly forwards: bright when looking towards the sun
+  let fwd = 0.25 + 1.6 * pow(max(dot(L, -V), 0.0), 6.0);
+  let amb = textureSampleLevel(envCube, sampC, vec3f(0.0, 1.0, 0.0), ENV_MAXMIP).rgb;
+  var col = vec3f(0.9) * (sunE * fwd / PI * 0.8 + amb * 1.3);
+  let T = exp(-max(F.fogExt.rgb, vec3f(F.fogExt.w)) * dist);
+  let fogCol = skyAtmo(normalize(vec3f(-V.x, 0.002, -V.z)));
+  col = col * T + fogCol * (1.0 - T);
+  return vec4f(col * a, a);
+}
 @vertex fn vsShadow(@location(0) pos: vec3f) -> @builtin(position) vec4f {
   return M.shadowVP * (M.rot * vec4f(pos, 1.0));
 }

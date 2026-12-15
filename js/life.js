@@ -18,6 +18,8 @@ export const MODELS = {
   whale: { len: 13, draft: 0, flip: false, yaw: 0, anim: 2 },
   fish: { len: 1.3, draft: 0, flip: false, yaw: 0, anim: 1 },
   gull: { len: 1.3, draft: 0, flip: false, yaw: 90, anim: 3 },
+  marker: { len: 3, draft: 1.0, flip: false, yaw: 0, anim: 0, file: 'real/lateral_sea_marker' },   // Poly Haven, CC0
+  buoy: { len: 1.07, draft: 0.45, flip: false, yaw: 0, anim: 0, file: 'real/ocean_buoy' },
 };
 
 function rng(seed) {
@@ -50,6 +52,9 @@ export function makeLife() {
   add('motorboat', { route: 'loop', cx: 2600, cz: 3100, rad: 1150, speed: 6.5, ph: 1.0 }, 4);
   add('motorboat', { route: 'loop', cx: -800, cz: -6500, rad: 1300, speed: -6.0, ph: 3.3 }, 4);
   add('cargoship', { route: 'line', z0: -13000, x0: -16000, x1: 16000, speed: 7.5, ph: 0.35 }, 4);
+  // channel markers down the west side of the passage and a buoy on the shoal off the islet
+  for (const [cx, cz, ph] of [[-560, -300, 0.4], [-640, -1500, 2.2], [-520, -2600, 4.1]]) add('marker', { route: 'moored', cx, cz, ph }, 4);
+  add('buoy', { route: 'moored', cx: 230, cz: -3050, ph: 1.3 }, 4);
 
   // ---- animals ----
   const sharks = [0, 1].map((i) => add('shark', { ring: 26 + i * 14, w: (i ? -1 : 1) * 0.075, ph: i * 2.4, side: i ? -1 : 1 }));
@@ -93,7 +98,7 @@ export function makeLife() {
 
     for (const a of actors) {
       if (!MODELS[a.kind].isBoat && !a.route) continue;
-      const L = MODELS[a.kind].len, B = L * (a.kind === 'cargoship' ? 0.15 : 0.32);
+      const L = MODELS[a.kind].len, B = a.route === 'moored' ? L : L * (a.kind === 'cargoship' ? 0.15 : 0.32);
       if (a.route === 'loop') {
         const ang = a.ph + t * a.speed / a.rad;
         a.x = a.cx + Math.cos(ang) * a.rad; a.z = a.cz + Math.sin(ang) * a.rad;
@@ -102,6 +107,10 @@ export function makeLife() {
       } else if (a.route === 'drift') {
         a.x = a.cx + Math.sin(t * 0.01 + a.ph) * 15; a.z = a.cz + Math.cos(t * 0.013 + a.ph) * 15;
         a.yaw = a.ph + Math.sin(t * 0.02 + a.ph) * 0.6;   // swinging slowly on its anchor
+      } else if (a.route === 'moored') {
+        // swinging a metre or so around its mooring chain
+        a.x = a.cx + Math.sin(t * 0.05 + a.ph) * 1.2; a.z = a.cz + Math.cos(t * 0.037 + a.ph) * 1.2;
+        a.yaw = a.ph + Math.sin(t * 0.03 + a.ph) * 0.4;
       } else if (a.route === 'line') {
         const span = a.x1 - a.x0, u = ((a.ph * span + t * a.speed) % span + span) % span;
         a.x = a.x0 + u; a.z = a.z0; a.yaw = 0;

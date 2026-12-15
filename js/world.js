@@ -118,3 +118,32 @@ export function landHeightMap() {
   }
   return out;
 }
+
+// ---- trees ----
+// One record per tree: x, ground y, z, type + random (type 0 broadleaf, 1 conifer, 2 palm; fraction = per-tree random).
+// Placed on a jittered grid where the island shader paints forest: gentle enough slopes, above the beach,
+// below the bare tops, with clearings from low-frequency noise.
+export function treeSites() {
+  const out = [];
+  ISLANDS.forEach((isl, k) => {
+    const sp = isl.r > 2000 ? 15 : isl.r > 1700 ? 13 : 10;
+    const R = isl.r * 1.3;
+    for (let z = isl.z - R; z < isl.z + R; z += sp) {
+      for (let x = isl.x - R; x < isl.x + R; x += sp) {
+        const jx = x + (hash2(x, z, 1 + k) - 0.5) * sp * 0.9, jz = z + (hash2(x, z, 2 + k) - 0.5) * sp * 0.9;
+        const y = islandH(isl, jx, jz);
+        if (y < 3.5 || y > 250) continue;
+        const r = hash2(jx, jz, 9);
+        const dens = fbm(jx * 0.004, jz * 0.004, 41 + k, 3);                   // forest patches and clearings
+        if (dens < 0.36 + 0.25 * Math.max(0, (y - 150) / 100) || r > 0.8 + dens) continue;
+        const gx = islandH(isl, jx + 3, jz) - islandH(isl, jx - 3, jz), gz = islandH(isl, jx, jz + 3) - islandH(isl, jx, jz - 3);
+        if (6 / Math.hypot(gx, 6, gz) < 0.74) continue;
+        let type = r < 0.2 ? 1 : 0;
+        if (y > 150 && r < 0.6) type = 1;
+        if (y < 16 && hash2(jx, jz, 13) < 0.75) type = 2;
+        out.push(jx, y - 0.5, jz, type + hash2(jx, jz, 17) * 0.999);
+      }
+    }
+  });
+  return new Float32Array(out);
+}

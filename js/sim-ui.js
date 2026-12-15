@@ -16,7 +16,7 @@ const CTLS = [
   { k: 'windSpeed', label: 'Wind', min: 2, max: 28, fmt: (v) => `${v.toFixed(1)} m/s` },
   { k: 'swellHs', label: 'Swell', min: 0, max: 5, fmt: (v) => `${v.toFixed(1)} m` },
   { k: 'clouds', label: 'Clouds', min: 0.1, max: 0.95, fmt: (v) => `${Math.round(v * 100)}%` },
-  { k: 'sunElev', label: 'Sun', min: 4, max: 60, fmt: (v) => `${Math.round(v)}°` },
+  { k: 'sunElev', label: 'Sun', min: -12, max: 60, fmt: (v) => v < -4 ? 'Night' : `${Math.round(v)}°` },
 ];
 
 const PRESETS = {
@@ -24,6 +24,7 @@ const PRESETS = {
   Breeze: { windSpeed: 13, swellHs: 2, clouds: 0.48, sunElev: 35 },
   Gale: { windSpeed: 19, swellHs: 3.2, clouds: 0.78, sunElev: 26 },
   Storm: { windSpeed: 26, swellHs: 4.6, clouds: 0.95, sunElev: 18 },
+  Night: { windSpeed: 9, swellHs: 1.4, clouds: 0.35, sunElev: -10 },
 };
 
 const BEAUFORT = [[0.5, 'Calm'], [1.6, 'Light air'], [3.4, 'Light breeze'], [5.5, 'Gentle breeze'], [8, 'Moderate breeze'],
@@ -39,6 +40,40 @@ function stepHelm(h, throttle, rudder, dt) {
   h.yaw += (rate - h.yaw) * Math.min(1, dt / 1.5);
   h.heading += h.yaw * dt;
   h.heel = (rudder / 35) * (h.v / VMAX) ** 2 * 4.0;
+  return h;
+}
+// Live manoeuvring model (surge, sway, yaw). Scripted reels keep stepHelm above so the approved reel stays the same.
+// Units: m, s, deg. Starboard rudder (+) turns to starboard (heading decreases). Sway v is + to starboard.
+function stepShip(h, P, thruster, dt) {
+  const D = Math.PI / 180;
+  h.thr = h.thr ?? 0; h.sway = h.sway ?? 0; h.dx = h.dx ?? 0; h.dz = h.dz ?? 0;
+  h.thr += (P.throttle - h.thr) * Math.min(1, dt / 2.5);                       // engine and pitch lag
+  const fx = Math.cos(h.heading * D), fz = -Math.sin(h.heading * D);
+  const wx = Math.cos(P.windDir * D), wz = Math.sin(P.windDir * D);             // wind and wind-sea travel direction
+  const hsW = 0.0214 * P.windSpeed * P.windSpeed, hs = Math.hypot(hsW, P.swellHs || 0);
+  const head = Math.max(0, -(fx * wx + fz * wz));                               // 1 = steaming straight into the seas
+  const thrust = Math.sign(h.thr) * h.thr * h.thr * VMAX * VMAX * (h.thr < 0 ? 0.55 : 1);
+  const sp = Math.abs(h.v) / VMAX;
+  const rTurn = 2.8 * h.yaw * h.yaw * Math.min(1, sp * 3);                     // drag from the hull sliding through a turn
+  const rWave = 0.42 * hs * hs * (0.25 + head) * sp;                            // added resistance in a seaway
+  const drag = h.v * Math.abs(h.v) + Math.sign(h.v) * (rTurn + rWave);
+  h.v += (thrust - drag) / (VMAX * 10) * dt;
+  if (Math.abs(h.v) < 0.02 && Math.abs(h.thr) < 0.02) h.v = 0;
+  // yaw: first-order Nomoto, rudder force grows with flow past it (speed plus propeller wash), plus bow thruster
+  const flow = Math.max(-1, Math.min(1, (h.v + 2.2 * h.thr) / VMAX));
+  const rT = -(P.rudder / 35) * 5.2 * flow - thruster * 2.2 * Math.max(0, 1 - Math.abs(h.v) / 3);
+  const T = 3 + 8 / (1 + Math.abs(h.v));
+  h.yaw += (rT - h.yaw) * Math.min(1, dt / T);
+  h.heading += h.yaw * dt;
+  // sway: the hull drifts out of a turn (drift angle), the thruster pushes the bow sideways
+  const vT = 0.22 * 60 * h.yaw * D * Math.sign(h.v || 1) + thruster * 0.35 * Math.max(0, 1 - Math.abs(h.v) / 3);
+  h.sway += (vT - h.sway) * Math.min(1, dt / 4);
+  // leeway from wind on the superstructure plus slow wave drift, in world space
+  const lee = 0.022 * P.windSpeed * (P.gust || 1) * (1 - 0.6 * Math.min(1, Math.abs(h.v) / VMAX)) + 0.03 * hs;
+  h.dx += (wx * lee - h.dx) * Math.min(1, dt / 20); h.dz += (wz * lee - h.dz) * Math.min(1, dt / 20);
+  // heel: outward in a steady turn (speed x turn rate) plus a steady list away from the wind
+  const px = Math.sin(h.heading * D), pz = Math.cos(h.heading * D);
+  h.heel = -h.yaw * h.v * 0.12 + (wx * px + wz * pz) * P.windSpeed * P.windSpeed * 0.0035;
   return h;
 }
 // Cliff walls (same as main.js) for a simple aground check in live play.
@@ -162,7 +197,9 @@ export function initSimUI(SIM, qs) {
       <div class="list">Ocean renderer based on web-ocean by Noniv (MIT). Ship: offshore supply vessel (CC0).<br>
       Shark, Dolphin, Whale, Fish Tuna by Quaternius (CC0).<br>
       Flying seagull, Sailboat, Boat by Poly by Google; Yacht, Container Ship by Alex Safayan:
-      <a href="https://creativecommons.org/licenses/by/3.0/" target="_blank" rel="noopener">CC-BY 3.0</a>, via <a href="https://poly.pizza" target="_blank" rel="noopener">Poly Pizza</a>.</div></div>`);
+      <a href="https://creativecommons.org/licenses/by/3.0/" target="_blank" rel="noopener">CC-BY 3.0</a>, via <a href="https://poly.pizza" target="_blank" rel="noopener">Poly Pizza</a>.<br>
+      Buoys: Ocean Buoy, Lateral Sea Marker from <a href="https://polyhaven.com" target="_blank" rel="noopener">Poly Haven</a> (CC0).<br>
+      Sound: Joseph Sardin, <a href="https://bigsoundbank.com" target="_blank" rel="noopener">BigSoundBank</a> (CC0).</div></div>`);
     cr.addEventListener('click', (e) => { if (e.target.tagName !== 'A') cr.classList.toggle('open'); });
     document.body.appendChild(cr);
   }
@@ -174,8 +211,31 @@ export function initSimUI(SIM, qs) {
   const chipEls = {};
   for (const name of Object.keys(PRESETS)) {
     const c = html(`<div class="chip">${name}</div>`);
-    c.addEventListener('click', () => tweenTo(PRESETS[name], 1.6));
+    c.addEventListener('click', () => { tweenTo(PRESETS[name], 1.6); wx.base = { ...PRESETS[name] }; wx.next = SIM.time() + 90 + Math.random() * 90; });
     dock.querySelector('.chips').appendChild(c); chipEls[name] = c;
+  }
+  // live weather: gusts always; with Live on, the weather also drifts around the chosen preset every few minutes
+  const wx = { live: !scripted, base: { windSpeed: P.windSpeed, swellHs: P.swellHs, clouds: P.clouds, sunElev: P.sunElev }, next: 120, ph: Math.random() * 100 };
+  if (!reel) {
+    const lc = html(`<div class="chip" title="Weather changes on its own">Live</div>`);
+    lc.classList.toggle('on', wx.live);
+    lc.addEventListener('click', () => { wx.live = !wx.live; lc.classList.toggle('on', wx.live); });
+    dock.querySelector('.chips').appendChild(lc);
+  }
+  function weather(t, dt) {
+    // gust factor: a few incommensurate waves plus short lulls, about +-20 % in a breeze
+    wx.ph += dt;
+    const g = Math.sin(wx.ph * 0.21) * 0.5 + Math.sin(wx.ph * 0.067 + 1.3) * 0.35 + Math.sin(wx.ph * 0.53 + 4.1) * 0.25;
+    P.gust = 1 + 0.17 * g;
+    if (!wx.live || tween || t < wx.next) return;
+    const b = wx.base, j = (a) => (Math.random() * 2 - 1) * a;
+    const target = {
+      windSpeed: Math.max(2, Math.min(28, b.windSpeed * (1 + j(0.22)))),
+      swellHs: Math.max(0.3, Math.min(5, b.swellHs * (1 + j(0.2)))),
+      clouds: Math.max(0.05, Math.min(1, b.clouds + j(0.18))),
+    };
+    tweenTo(target, 70 + Math.random() * 50);
+    wx.next = t + 150 + Math.random() * 150;
   }
   if (!reel) {
     // camera views (keys 1-4, C cycles)
@@ -215,7 +275,7 @@ export function initSimUI(SIM, qs) {
   strikeBtn.addEventListener('pointerdown', () => strikeBtn.classList.add('press'));
   addEventListener('pointerup', () => strikeBtn.classList.remove('press'));
   if (!reel) {
-    const hint = html(`<div id="hint" class="sim">W/S throttle · A/D rudder · drag to orbit · scroll to zoom · 1-4 views · P photo</div>`);
+    const hint = html(`<div id="hint" class="sim">W/S throttle · A/D rudder · Q/E bow thruster · drag to orbit · scroll to zoom · 1-4 views · P photo</div>`);
     document.body.appendChild(hint);
   }
 
@@ -267,7 +327,7 @@ export function initSimUI(SIM, qs) {
   function updateStats() {
     const U = P.windSpeed;
     const bft = BEAUFORT.findIndex(([v]) => U < v);
-    $('sWind').textContent = `${U.toFixed(1)} m/s`;
+    $('sWind').textContent = `${(U * (P.gust || 1)).toFixed(1)} m/s`;
     $('sBft').textContent = `Bft ${bft} · ${BEAUFORT[bft][1]}`;
     const hsW = Math.min(0.21 * U * U / 9.81, 1.6e-3 * U * Math.sqrt(P.fetchKm * 1000 / 9.81));
     const hs = Math.hypot(hsW, P.swellHs);
@@ -291,50 +351,116 @@ export function initSimUI(SIM, qs) {
     for (const n in chipEls) chipEls[n].classList.toggle('on', n === name);
   }
 
-  // ---- live sound (WebAudio, starts on first interaction) ----
-  let ac = null, gSea = null, gWind = null, sndOn = true, noiseBuf = null;
+  // ---- live sound (WebAudio, starts on first interaction): real recordings, mixed from the simulation ----
+  let ac = null, master = null, an = null, sndOn = true, noiseBuf = null;
+  const bufs = {}, layers = {};
   if ($('photo')) $('photo').addEventListener('click', () => window.__togglePhoto());
   const sndBtn = $('snd');
-  sndBtn.addEventListener('click', () => { sndOn = !sndOn; sndBtn.textContent = sndOn ? '🔊' : '🔇'; audioOn(); if (ac) (sndOn ? ac.resume() : ac.suspend()); });
+  sndBtn.addEventListener('click', () => {
+    sndOn = !sndOn; sndBtn.textContent = sndOn ? '🔊' : '🔇'; audioOn();
+    if (master) master.gain.setTargetAtTime(sndOn ? 0.9 : 0, ac.currentTime, 0.1);
+  });
+  // a loop played as overlapping copies with long crossfades, so there is no gap at the join
+  function crossLoop(name) {
+    const out = ac.createGain(); out.gain.value = 0;
+    const rate = ac.createGain(); rate.connect(out); out.connect(master);
+    const L = { out, next: 0, rate: 1, srcs: [] };
+    L.tick = () => {
+      const b = bufs[name]; if (!b) return;
+      const now = ac.currentTime, X = Math.min(3, b.duration * 0.2);
+      if (now < L.next - 0.5) return;
+      const t0 = Math.max(now, L.next), s = ac.createBufferSource(), g = ac.createGain();
+      s.buffer = b; s.playbackRate.value = L.rate;
+      const len = b.duration / L.rate, off = L.next === 0 ? Math.random() * b.duration * 0.5 : 0;
+      g.gain.setValueAtTime(0, t0); g.gain.linearRampToValueAtTime(1, t0 + X);
+      g.gain.setValueAtTime(1, t0 + len - off - X); g.gain.linearRampToValueAtTime(0, t0 + len - off);
+      s.connect(g).connect(rate); s.start(t0, off); s.stop(t0 + len - off + 0.05);
+      L.next = t0 + len - off - X;
+      L.srcs = L.srcs.filter((x) => x.t > now); L.srcs.push({ s, t: t0 + len - off });
+    };
+    L.setRate = (r) => { L.rate = r; for (const x of L.srcs) x.s.playbackRate.setTargetAtTime(r, ac.currentTime, 0.4); };
+    return L;
+  }
   function audioOn() {
     if (ac || scripted || !sndOn) return;
     ac = new AudioContext();
-    noiseBuf = ac.createBuffer(2, ac.sampleRate * 4, ac.sampleRate);
-    for (let ch = 0; ch < 2; ch++) { const d = noiseBuf.getChannelData(ch); for (let i = 0; i < d.length; i++) d[i] = Math.random() * 2 - 1; }
-    const loop = (type, f, q) => {
-      const s = ac.createBufferSource(); s.buffer = noiseBuf; s.loop = true;
-      const fl = ac.createBiquadFilter(); fl.type = type; fl.frequency.value = f; fl.Q.value = q;
-      const g = ac.createGain(); g.gain.value = 0; s.connect(fl).connect(g).connect(ac.destination); s.start(); return g;
-    };
-    gSea = loop('lowpass', 420, 0.5); gWind = loop('bandpass', 700, 0.7);
+    const comp = ac.createDynamicsCompressor(); comp.threshold.value = -10; comp.ratio.value = 6;
+    master = ac.createGain(); master.gain.value = 0.9; master.connect(comp).connect(ac.destination);
+    an = ac.createAnalyser(); an.fftSize = 8192; comp.connect(an);
+    noiseBuf = ac.createBuffer(1, ac.sampleRate * 2, ac.sampleRate);
+    { const d = noiseBuf.getChannelData(0); for (let i = 0; i < d.length; i++) d[i] = Math.random() * 2 - 1; }
+    for (const n of ['sea', 'hullwash', 'wind', 'rain', 'engine', 'gulls', 'surf', 'slam', 'thunder_close', 'thunder_far']) {
+      fetch(`assets/sound/${n}.ogg`).then((r) => r.arrayBuffer()).then((a) => ac.decodeAudioData(a)).then((b) => { bufs[n] = b; }).catch(() => {});
+    }
+    for (const n of ['sea', 'hullwash', 'wind', 'rain', 'engine', 'gulls', 'surf']) layers[n] = crossLoop(n);
   }
   addEventListener('pointerdown', audioOn, { once: true });
+  window.__sound = () => {
+    let peak = 0, rms = 0;
+    if (an) { const d = new Float32Array(an.fftSize); an.getFloatTimeDomainData(d); for (const v of d) { peak = Math.max(peak, Math.abs(v)); rms += v * v; } rms = Math.sqrt(rms / d.length); }
+    const db = (x) => (20 * Math.log10(x + 1e-9)).toFixed(1);
+    return { state: ac && ac.state, loaded: Object.keys(bufs).length, rmsDb: db(rms), peakDb: db(peak) };
+  };
+  function oneShot(name, t, gain, lowpass = 20000, rate = 1) {
+    const b = bufs[name]; if (!b) return false;
+    const s = ac.createBufferSource(); s.buffer = b; s.playbackRate.value = rate;
+    const f = ac.createBiquadFilter(); f.type = 'lowpass'; f.frequency.value = lowpass;
+    const g = ac.createGain(); g.gain.value = gain;
+    s.connect(f).connect(g).connect(master); s.start(t); return true;
+  }
   // thunder: sound travels 343 m/s, so a far strike is heard seconds later, quieter and duller
   function thunder(dist = 0) {
     if (!ac || !sndOn) return;
     const t = ac.currentTime + dist / 343, far = 1 / (1 + dist / 1500);
-    const crack = ac.createBufferSource(); crack.buffer = noiseBuf;
-    const hp = ac.createBiquadFilter(); hp.type = 'highpass'; hp.frequency.value = 900;
-    const gc = ac.createGain(); gc.gain.setValueAtTime(0.9 * far * far + 0.001, t); gc.gain.exponentialRampToValueAtTime(0.001, t + 0.35);
-    crack.connect(hp).connect(gc).connect(ac.destination); crack.start(t); crack.stop(t + 0.4);
+    const ok = dist < 1200 ? oneShot('thunder_close', t, 1.1 * far + 0.15, 1500 + 18000 * far, 0.95 + Math.random() * 0.1)
+      : oneShot('thunder_far', t, 0.4 + 0.8 * far, 400 + 4000 * far, 0.9 + Math.random() * 0.15);
+    if (ok) return;
+    // fallback while the recordings load: filtered noise
     const boom = ac.createBufferSource(); boom.buffer = noiseBuf; boom.loop = true;
     const lp = ac.createBiquadFilter(); lp.type = 'lowpass'; lp.frequency.value = 70 + 70 * far;
-    const gb = ac.createGain(); gb.gain.setValueAtTime(0, t); gb.gain.linearRampToValueAtTime(2.6 * far, t + 0.05 + 0.4 * (1 - far));
+    const gb = ac.createGain(); gb.gain.setValueAtTime(0, t); gb.gain.linearRampToValueAtTime(1.2 * far, t + 0.05 + 0.4 * (1 - far));
     gb.gain.exponentialRampToValueAtTime(0.001, t + 5.5 + 3 * (1 - far));
-    boom.connect(lp).connect(gb).connect(ac.destination); boom.start(t); boom.stop(t + 8.6);
+    boom.connect(lp).connect(gb).connect(master); boom.start(t); boom.stop(t + 8.6);
   }
+  let slamT = 0, surfT = 0, surfG = 0;
   function updateSound() {
     if (!ac) return;
-    const w = (P.windSpeed - 2) / 18, t = ac.currentTime;
-    gSea.gain.setTargetAtTime(0.18 + 0.35 * w + 0.08 * P.swellHs / 4, t, 0.3);
-    gWind.gain.setTargetAtTime(0.02 + 0.22 * w * w, t, 0.3);
+    const t = ac.currentTime, W = P.windSpeed * (P.gust || 1), w = Math.max(0, (W - 2) / 22), sh = SIM.ship();
+    // how close the listener is to the ship (bridge = on board)
+    const near = SIM.camMode() === 'bridge' ? 1 : 1 / (1 + Math.max(0, (SIM.orbit.dist || 100) - 30) / 90);
+    const sp = Math.min(1, Math.abs(P.shipSpeed) / 8), thr = Math.abs(P.throttle);
+    const day = 1 - Math.min(1, Math.max(0, (-1 - P.sunElev) / 6));
+    for (const n in layers) layers[n].tick();
+    const set = (n, g) => layers[n] && layers[n].out.gain.setTargetAtTime(g, t, 0.4);
+    set('sea', 0.35 + 0.35 * w + 0.06 * P.swellHs);
+    set('wind', 0.03 + 0.9 * w * w);
+    set('rain', 0.9 * (P.rain || 0));
+    set('hullwash', (0.05 + 0.75 * sp) * near);
+    set('engine', (0.12 + 0.45 * thr) * near * (SIM.camMode() === 'bridge' ? 0.6 : 1));
+    set('gulls', 0.32 * day * (1 - (P.storm || 0)) * (0.6 + 0.4 * near));
+    if (layers.wind) layers.wind.setRate(0.9 + 0.2 * ((P.gust || 1) - 0.8));
+    if (layers.engine) layers.engine.setRate(0.85 + 0.35 * thr);
+    if (layers.hullwash) layers.hullwash.setRate(0.85 + 0.3 * sp);
+    // surf grows as the ship nears a shore (checked twice a second)
+    if (t - surfT > 0.5) {
+      surfT = t; surfG = 0;
+      for (const [r, g] of [[200, 0.7], [500, 0.4], [1100, 0.18]]) {
+        let hit = false;
+        for (let k = 0; k < 8 && !hit; k++) hit = SIM.landH(sh.x + Math.cos(k * 0.785) * r, sh.z + Math.sin(k * 0.785) * r) > 0;
+        if (hit) { surfG = g; break; }
+      }
+    }
+    set('surf', surfG);
+    // bow slam: the stem plunging hard into a sea
+    const bowV = sh.vh + sh.vp * 25;
+    if (bowV < -2.6 && t - slamT > 1.6) { slamT = t; oneShot('slam', t, Math.min(1.2, (-bowV - 2) * 0.4) * (0.3 + 0.7 * near), 2500 + 6000 * near, 0.9 + Math.random() * 0.2); }
   }
 
   // ---- helm keys (live) ----
   const keys = {};
   let rudderByKey = false, aground = 0;
   if (!scripted && qs.get('free') !== '1') {
-    addEventListener('keydown', (e) => { if (e.target.tagName === 'INPUT') return; keys[e.code] = true; if (/^(Arrow|Key[WASD])/.test(e.code)) { e.preventDefault(); audioOn(); } });
+    addEventListener('keydown', (e) => { if (e.target.tagName === 'INPUT') return; keys[e.code] = true; if (/^(Arrow|Key[WASDQE])/.test(e.code)) { e.preventDefault(); audioOn(); } });
     addEventListener('keyup', (e) => { keys[e.code] = false; });
     addEventListener('blur', () => { for (const k in keys) keys[k] = false; });
   }
@@ -344,7 +470,8 @@ export function initSimUI(SIM, qs) {
     if (up || dn) setCtl('throttle', P.throttle + (up ? 0.5 : -0.5) * dt);
     if (lt || rt) { rudderByKey = true; setCtl('rudder', P.rudder + (rt ? 45 : -45) * dt); }
     else if (rudderByKey) { const r = P.rudder; setCtl('rudder', Math.sign(r) * Math.max(0, Math.abs(r) - 35 * dt)); if (Math.abs(P.rudder) < 0.01) rudderByKey = false; }
-    stepHelm(helm, P.throttle, P.rudder, dt);
+    const thruster = (keys.KeyE ? 1 : 0) - (keys.KeyQ ? 1 : 0);
+    stepShip(helm, P, thruster, dt);
     // aground: the keel (4.5 m draft) drags on the bottom just ahead of the bow and the ship grinds to a halt
     const S = SIM.ship(), fx = Math.cos(helm.heading * Math.PI / 180), fz = -Math.sin(helm.heading * Math.PI / 180);
     aground = Math.max(0, aground - dt);
@@ -357,7 +484,7 @@ export function initSimUI(SIM, qs) {
     }
     if (Math.abs(helm.v) > 0.3 || up || dn || lt || rt) SIM.orbit.idle = 0;
   }
-  function applyHelm(h) { P.shipSpeed = h.v; P.shipHeading = h.heading; P.heel = h.heel; }
+  function applyHelm(h) { P.shipSpeed = h.v; P.shipHeading = h.heading; P.heel = h.heel; P.shipSway = h.sway || 0; P.shipDrift = [h.dx || 0, h.dz || 0]; }
 
   // ---- auto lightning in storms (live only) ----
   let nextAuto = 4;
@@ -392,7 +519,7 @@ export function initSimUI(SIM, qs) {
       for (const k in tween.to) setCtl(k, tween.from[k] + (tween.to[k] - tween.from[k]) * u);
       if (u >= 1) tween = null;
     }
-    if (!scripted) autoLightning(t);
+    if (!scripted) { autoLightning(t); weather(t, dt); }
     if (scripted || t - lastStats > 0.12 || t < lastStats) { updateStats(); lastStats = t; }
     updateSound();
   };

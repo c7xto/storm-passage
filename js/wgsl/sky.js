@@ -186,6 +186,26 @@ const SKY_W: f32 = ${SKY_W}.0;
 const SKY_H: f32 = ${SKY_H}.0;
 
 fn camR() -> f32 { return RG + F.atmo.y; }
+// volumetric cloud coverage (world km), shared with the surfaces for cloud shadows
+fn covField(xz: vec2f) -> f32 {
+  let cs = F.windP[1];
+  let t = F.cloudP.w;
+  var q = xz * cs.x + vec2f(t * 0.004, t * 0.0012);
+  q += vec2f(gnoise(q * 0.31 + vec2f(1.7, 9.2)), gnoise(q * 0.31 + vec2f(8.3, 2.8))) * cs.w;
+  var c = gnoise(q * vec2f(1.0, cs.y)) * 0.62 + gnoise(q * 2.07 + vec2f(5.1, 1.9)) * 0.30 + gnoise(q * 4.3 + vec2f(2.2, 7.4)) * 0.14;
+  c += gnoise(xz * 0.045 + vec2f(3.1, 1.3)) * 0.45;   // large-scale clustering
+  return c + 0.5;
+}
+// sun visibility under the cumulus deck at a world point (m): drifting cloud shadows
+fn cloudShadow(wp: vec3f) -> f32 {
+  if (F.vcl.x < 0.5 || F.sunDir.y < 0.02) { return 1.0; }
+  let hm = F.vcl.y + 0.25 * (F.vcl.z - F.vcl.y);
+  let L = F.sunDir.xyz;
+  let pk = wp.xz * 0.001 + L.xz * (hm - wp.y * 0.001) / L.y;
+  let e = covField(pk) - (1.0 - F.cloudP.y) - 0.04;
+  return 1.0 - 0.88 * smoothstep(-0.08, 0.2, e);
+}
+
 
 fn sampleTrans(r: f32, mu: f32) -> vec3f {
   return textureSampleLevel(transLUT, sampC, transRMuToUV(r, mu), 0.0).rgb;

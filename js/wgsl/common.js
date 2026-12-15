@@ -37,6 +37,7 @@ struct Frame {
   storm:    vec4f,     // storm 0..1, rain 0..1, visibility (m), time
   shipP:    vec4f,     // ship x, z, forward x, forward z
   shipP2:   vec4f,     // half length, half beam, waterline height, -
+  night:    vec4f,     // night 0..1 (moonlit), -, -, -
 };
 `;
 

@@ -6,6 +6,7 @@ import { N, CASCADES, SKY_W, SKY_H, ENV_SIZE, ENV_MIPS, FRAME_WGSL as FRAME_WGSL
 import { SIM_INIT, SIM_EVOLVE, FFT_ROWS, FFT_COLS, SIM_MIPS, FOAM_TEX, RGBA8_MIPS, FOAM_UPDATE, ARRAY16_MIPS, FOAM_RES } from './wgsl/sim.js';
 import { TRANS_LUT, MS_LUT, SKYVIEW_LUT, ENV_CUBE, CUBE_MIPS, SUN_VIS } from './wgsl/sky.js';
 import { OCEAN, SKY_BG, HEIGHT_PROBE, SHIP_PROBE } from './wgsl/ocean.js';
+import { makeSpray } from './spray.js';
 import { MESH_WGSL, STRIDE, placeholderShip, flattenThree, normalizeShip } from './mesh.js';
 import { ISLANDS, islandMesh, landHeight, landHeightMap, LAND_RES } from './world.js';
 import { makeLife, MODELS, PROBE_N } from './life.js';
@@ -64,10 +65,16 @@ export const P = {
 };
 const CASC_L = [1103.0, 211.3, 39.7, 7.43, 1.393, 0.2617];
 
-function fail(msg) {
+function fail(msg, poster = false) {
   const el = document.getElementById('err');
   el.style.display = 'block';
-  el.textContent = msg;
+  if (poster) {
+    // no WebGPU: show a still of the simulator with the reason, not bare error text
+    el.className = 'poster';
+    el.innerHTML = '<div class="card"><b>Storm Passage</b></div>';
+    el.querySelector('.card').append(msg);
+    const ld = document.getElementById('loading'); if (ld) ld.remove();
+  } else el.textContent = msg;
   log('FATAL ' + msg);
   throw new Error(msg);
 }
@@ -120,9 +127,9 @@ function mat4Light(o, L, r) {
 }
 
 async function main() {
-  if (!navigator.gpu) fail('WebGPU is not available in this browser.\n\nOpen this page in Chrome or Edge on a computer, Chrome on Android, or Safari on iOS 26 or later. In-app browsers (Instagram, TikTok) may not support it: use "Open in browser".');
+  if (!navigator.gpu) fail('WebGPU is not available in this browser.\n\nOpen this page in Chrome or Edge on a computer, Chrome on Android, or Safari on iOS 26 or later. In-app browsers (Instagram, TikTok) may not support it: use "Open in browser".', true);
   const adapter = await navigator.gpu.requestAdapter({ powerPreference: 'high-performance' });
-  if (!adapter) fail('No WebGPU adapter found.');
+  if (!adapter) fail('This device has no WebGPU graphics adapter, so the live ocean cannot run here. Try Chrome or Edge on a computer, Chrome on Android, or Safari on iOS 26 or later.', true);
   const hasTS = adapter.features.has('timestamp-query');
   const device = await adapter.requestDevice({
     requiredFeatures: hasTS ? ['timestamp-query'] : [],
@@ -296,7 +303,7 @@ async function main() {
     magFilter: 'linear', minFilter: 'linear', mipmapFilter: 'linear',
     addressModeU: 'repeat', addressModeV: 'repeat', maxAnisotropy: 16,
   });
-  const frameUBO = mkBuf(512, GU.UNIFORM | GU.COPY_DST, 'frame ubo');
+  const frameUBO = mkBuf(576, GU.UNIFORM | GU.COPY_DST, 'frame ubo');
   const sunVisBuf = mkBuf(16, GU.STORAGE, 'sun visibility');
   const transView = transLUT.createView();
   const msView = msLUT.createView();
@@ -384,6 +391,24 @@ async function main() {
   const shadowView = shadowTex.createView();
   const shadowSamp = device.createSampler({ compare: 'less', magFilter: 'linear', minFilter: 'linear' });
   const meshBGL = meshPipe.getBindGroupLayout(0);
+  const treePipe = await device.createRenderPipelineAsync({
+    label: 'trees', layout: 'auto',
+    vertex: { module: meshMod, entryPoint: 'vsTree', buffers: [{ arrayStride: 16, stepMode: 'instance', attributes: [{ shaderLocation: 0, offset: 0, format: 'float32x4' }] }] },
+    fragment: { module: meshMod, entryPoint: 'fsTree', targets: [{ format: HDR }] },
+    primitive: { topology: 'triangle-list', cullMode: 'none' },
+    depthStencil: { format: 'depth32float', depthWriteEnabled: true, depthCompare: 'greater' },
+    multisample: { count: MSAA, alphaToCoverageEnabled: MSAA > 1 },
+  });
+  const sprayPipe = await device.createRenderPipelineAsync({
+    label: 'spray', layout: 'auto',
+    vertex: { module: meshMod, entryPoint: 'vsSpray', buffers: [{ arrayStride: 32, stepMode: 'instance', attributes: [
+      { shaderLocation: 0, offset: 0, format: 'float32x4' }, { shaderLocation: 1, offset: 16, format: 'float32x4' }] }] },
+    fragment: { module: meshMod, entryPoint: 'fsSpray', targets: [{ format: HDR, blend: {
+      color: { srcFactor: 'one', dstFactor: 'one-minus-src-alpha' }, alpha: { srcFactor: 'one', dstFactor: 'one-minus-src-alpha' } } }] },
+    primitive: { topology: 'triangle-list', cullMode: 'none' },
+    depthStencil: { format: 'depth32float', depthWriteEnabled: false, depthCompare: 'greater' },
+    multisample: { count: MSAA },
+  });
   const shadowPipe = await device.createRenderPipelineAsync({
     label: 'shadow', layout: device.createPipelineLayout({ bindGroupLayouts: [device.createBindGroupLayout({ entries: [
       { binding: 8, visibility: GPUShaderStage.VERTEX | GPUShaderStage.FRAGMENT, buffer: { type: 'uniform' } }] })] }),
@@ -438,8 +463,30 @@ async function main() {
       { binding: 11, resource: tv.nrm || flatN1.createView() }, { binding: 12, resource: sampTex }] });
     return { ...base, ubo, u: new Float32Array(64), bgm };
   }
+  // island trees: positions come from a worker; drawn as instanced cards
+  const trees = { buf: null, count: 0, bg: null };
+  if (qs.get('trees') !== '0') {
+    const tw = new Worker(new URL('./trees-worker.js', import.meta.url), { type: 'module' });
+    tw.onmessage = (e) => {
+      const a = e.data;
+      trees.buf = mkBuf(a.byteLength, GU.VERTEX | GU.COPY_DST, 'trees');
+      device.queue.writeBuffer(trees.buf, 0, a);
+      trees.count = a.length / 4;
+      tw.terminate();
+    };
+  }
   let ship = makeMesh(placeholderShip(), 'ship');
   const cliffs = ISLANDS.map((isl, i) => makeMesh(islandMesh(isl, isl.r > 2000 ? 170 : 230), 'island' + i));
+  trees.bg = device.createBindGroup({ layout: treePipe.getBindGroupLayout(0), entries: [
+    { binding: 0, resource: { buffer: frameUBO } }, { binding: 1, resource: transView }, { binding: 2, resource: skyView },
+    { binding: 3, resource: sampClamp }, { binding: 4, resource: envCubeView }, { binding: 5, resource: { buffer: sunVisBuf } },
+    { binding: 8, resource: { buffer: cliffs[0].ubo } }] });
+  const spray = makeSpray(3000);
+  const sprayBuf = mkBuf(spray.data.byteLength, GU.VERTEX | GU.COPY_DST, 'spray');
+  const sprayBG = device.createBindGroup({ layout: sprayPipe.getBindGroupLayout(0), entries: [
+    { binding: 0, resource: { buffer: frameUBO } }, { binding: 1, resource: transView }, { binding: 2, resource: skyView },
+    { binding: 3, resource: sampClamp }, { binding: 4, resource: envCubeView }, { binding: 5, resource: { buffer: sunVisBuf } }] });
+  let sprayN = 0;
   const shipUrl = qs.get('ship') || (qs.get('noship') === '1' ? '' : 'assets/ship/osv.glb');
   if (!qs.has('ship') && shipUrl) { qs.set('shipLen', qs.get('shipLen') || '62'); qs.set('draft', qs.get('draft') || '4.5'); qs.set('flip', qs.get('flip') || '1'); }
   if (shipUrl) {
@@ -480,7 +527,7 @@ async function main() {
       const loader = new GLTFLoader();
       await Promise.all(Object.entries(MODELS).map(async ([name, spec]) => {
         try {
-          const g = await loader.loadAsync(`assets/world/raw/${name}.glb`);
+          const g = await loader.loadAsync(`assets/world/${spec.file || 'raw/' + name}.glb`);
           const m = normalizeShip(flattenThree(THREE, g.scene), { length: spec.len, draft: spec.draft, flip: spec.flip, yaw: spec.yaw });
           const tv = m.tex ? { base: await uploadImage(m.tex.base, true), mr: m.tex.mr ? await uploadImage(m.tex.mr, false) : null, nrm: m.tex.nrm ? await uploadImage(m.tex.nrm, false) : null } : null;
           const base = makeMesh(m, name, tv);
@@ -622,11 +669,13 @@ async function main() {
   // Uniform data
   // --------------------------------------------------------------------------------------
   const simF = new Float32Array(56);
-  const frameF = new Float32Array(128);
+  const frameF = new Float32Array(144);
+  // night: the sun hands over to the moon as the light once it is well below the horizon
+  const nightK = () => { const u = Math.min(1, Math.max(0, (-1 - P.sunElev) / 6)); return u * u * (3 - 2 * u); };
   const atmoF = new Float32Array(4);
   const proj = new Float32Array(16), view = new Float32Array(16), viewProj = new Float32Array(16);
   const LOOP = 600.0;  // s, spectrum time loop (frequencies quantised to it)
-  let needSpectrum = true, needLUT = true, envFull = 2;
+  let needSpectrum = true, needLUT = true, envFull = 2, lastSpecT = -1;
 
   function writeSimStatic() {
     for (let c = 0; c < C; c++) {
@@ -708,7 +757,8 @@ async function main() {
   }
   function updateShip(dt) {
     const a = shipAxes();
-    S.x += a.fx * P.shipSpeed * dt; S.z += a.fz * P.shipSpeed * dt;
+    const sw = P.shipSway || 0, dr = P.shipDrift || [0, 0];
+    S.x += (a.fx * P.shipSpeed + a.px * sw + dr[0]) * dt; S.z += (a.fz * P.shipSpeed + a.pz * sw + dr[1]) * dt;
     if (!S.h) return;
     let m = 0, bu = 0, uu = 0, cv = 0, vv = 0;
     shipLocal.forEach(([u, v], i) => { m += S.h[i]; bu += S.h[i] * u; uu += u * u; cv += S.h[i] * v; vv += v * v; });
@@ -828,13 +878,21 @@ async function main() {
     const L = [frameF[32], frameF[33], frameF[34]];
     const r = Math.max(shipLen(), ship.bounds.max[1] - ship.bounds.min[1]) * 0.6;
     mat4Light(lightVP, L, r);
+    const nk = nightK();
+    let deckPos = null;
+    if (nk > 0.02) {
+      const b = ship.bounds, lp = [b.max[0] * 0.15, b.min[1] + (b.max[1] - b.min[1]) * 0.62, 0];
+      deckPos = [shipRot[0] * lp[0] + shipRot[4] * lp[1] + S.x, shipRot[1] * lp[0] + shipRot[5] * lp[1] + S.heave, shipRot[2] * lp[0] + shipRot[6] * lp[1] + S.z];
+    }
     const put = (m, rot, tx, ty, tz, isShip, mode = 2, anim = null) => {
       const u = m.u;
+      let fI = flash, fP = flashPos, fR = 60;
+      if (isShip && deckPos && flash < 0.05) { fI = 0.3 * nk; fP = deckPos; fR = 22; }
       u.set(rot, 0); u[12] += tx; u[13] += ty; u[14] += tz;   // model = T * rot
       u.set(rot, 16);
       u.set(lightVP, 32);
-      u[48] = isShip ? 1 : 0; u[49] = isShip ? 0 : mode; u[50] = flash; u[51] = P.mist;
-      u[52] = flashPos[0] - cam.x; u[53] = flashPos[1] - cam.y; u[54] = flashPos[2] - cam.z; u[55] = 60;
+      u[48] = isShip ? 1 : 0; u[49] = isShip ? 0 : mode; u[50] = fI; u[51] = P.mist;
+      u[52] = fP[0] - cam.x; u[53] = fP[1] - cam.y; u[54] = fP[2] - cam.z; u[55] = fR;
       u[56] = m.hasTex ? 1 : 0; u[57] = isShip && P.recolor ? 1 : 0; u[58] = P.deckY; u[59] = P.bootH;
       if (anim) u.set(anim, 60); else u.fill(0, 60, 64);
       device.queue.writeBuffer(m.ubo, 0, u);
@@ -1087,14 +1145,17 @@ async function main() {
     f[20] = rx * tanX; f[21] = ry * tanX; f[22] = rz * tanX; f[23] = 0;
     f[24] = ux * tanY; f[25] = uy * tanY; f[26] = uz * tanY; f[27] = 0;
     f[28] = fx; f[29] = fy; f[30] = fz; f[31] = 0;
-    const se = P.sunElev * D2R, sa = P.sunAzim * D2R;
-    f[32] = Math.sin(sa) * Math.cos(se); f[33] = Math.sin(se); f[34] = -Math.cos(sa) * Math.cos(se); f[35] = 14.0;
+    let se = P.sunElev * D2R, sa = P.sunAzim * D2R, sunW = 14.0;
+    const nk = nightK();
+    if (P.sunElev < -4) { se = 32 * D2R; sa += 2.6; sunW = 14.0 * 0.013 * Math.min(1, (-4 - P.sunElev) / 3); }   // the moon
+    f[32] = Math.sin(sa) * Math.cos(se); f[33] = Math.sin(se); f[34] = -Math.cos(sa) * Math.cos(se); f[35] = sunW;
+    f[128] = nk;
     f[36] = W; f[37] = H; f[38] = 1 / W; f[39] = 1 / H;
     for (let c = 0; c < C; c++) { f[40 + c] = CASC_L[c]; f[48 + c] = 1 / CASC_L[c]; }
     f[56] = Math.cos(P.windDir * D2R); f[57] = Math.sin(P.windDir * D2R); f[58] = P.windSpeed;
     f[60] = P.cloudScale; f[61] = P.cloudStretch; f[62] = P.cloudBillow; f[63] = P.cloudWarp;
     f[64] = R0; f[65] = GRID; f[66] = FOAM_LEVEL_SIZE[0]; f[67] = FOAM_LEVEL_SIZE[1];
-    f[68] = P.exposure; f[69] = P.bloom; f[70] = frameIndex; f[71] = DBG;
+    f[68] = P.exposure * (1 + 3.5 * nk); f[69] = P.bloom; f[70] = frameIndex; f[71] = DBG;
     f[72] = P.haze; f[73] = Math.max(cam.y, 10) * 0.001; f[74] = P.veil; f[75] = 0.9;
     // deep water body scatter colour (greenish coastal water), unresolved slope variance
     f[76] = 0.016 * P.turbidity; f[77] = 0.080 * P.turbidity; f[78] = 0.096 * P.turbidity; f[79] = 0.0024;
@@ -1289,6 +1350,42 @@ async function main() {
     rigTime += dt;
     if (window.SIMHOOK) window.SIMHOOK(rigTime, dt);
     updateShip(dt);
+    {
+      const a = shipAxes(), hsW = 0.0214 * P.windSpeed * P.windSpeed;
+      sprayN = spray.update(dt, { x: S.x, z: S.z, fx: a.fx, fz: a.fz, px: a.px, pz: a.pz, hl: shipLen() * 0.5, hb: shipBeam() * 0.5,
+        heave: S.heave, vh: S.vh, vp: S.vp, speed: Math.abs(P.shipSpeed), hs: Math.hypot(hsW, P.swellHs || 0),
+        wx: Math.cos(P.windDir * D2R), wz: Math.sin(P.windDir * D2R), wind: P.windSpeed * (P.gust || 1), cx: cam.x, cz: cam.z });
+      sprayN = Math.min(sprayN, spray.max - 12);
+      const nk = nightK();
+      if ((nk > 0.02 || (P.storm || 0) > 0.5) && ship.bounds) {
+        // navigation lights: masthead and stern (white), port red, starboard green, each with its arc of visibility
+        const b = ship.bounds, R = shipRot, hgt = b.max[1] - b.min[1];
+        const wp = (x, y, z) => [R[0] * x + R[4] * y + R[8] * z + S.x, R[1] * x + R[5] * y + R[9] * z + S.heave, R[2] * x + R[6] * y + R[10] * z + S.z];
+        const zStb = (R[8] * a.px + R[10] * a.pz) > 0 ? 1 : -1;     // which model side is starboard
+        const lights = [
+          [wp(b.max[0] * 0.62, b.min[1] + hgt * 0.97, 0), 0, 'ahead'],
+          [wp(b.max[0] * 0.72, b.min[1] + hgt * 0.55, -zStb * b.max[2] * 0.95), 1, 'port'],
+          [wp(b.max[0] * 0.72, b.min[1] + hgt * 0.55, zStb * b.max[2] * 0.95), 2, 'stbd'],
+          [wp(b.min[0] * 0.98, b.min[1] + hgt * 0.32, 0), 0, 'astern'],
+          [wp(b.max[0] * 0.15, b.min[1] + hgt * 0.62, 0), 3, 'all'],
+        ];
+        const I = Math.max(nk, (P.storm || 0) * 0.5);
+        for (const [p, ci, arc] of lights) {
+          const dx = cam.x - p[0], dz = cam.z - p[2], dl = Math.hypot(dx, dz) || 1;
+          const ca = (dx * a.fx + dz * a.fz) / dl, side = (dx * a.px + dz * a.pz) / dl;
+          const vis = arc === 'all' || (arc === 'ahead' && ca > -0.38) || (arc === 'astern' && ca <= -0.38)
+            || (arc === 'port' && ca > -0.38 && side < 0.05) || (arc === 'stbd' && ca > -0.38 && side > -0.05);
+          if (!vis) continue;
+          const sz = 0.6 + dl * 0.004, d = spray.data;
+          let q = sprayN * 8;
+          d[q] = p[0]; d[q + 1] = p[1]; d[q + 2] = p[2]; d[q + 3] = sz; d[q + 4] = I * (ci === 3 ? 0.5 : 1); d[q + 5] = 10 + ci; d[q + 6] = 0; d[q + 7] = 0;
+          sprayN++; q += 8;
+          d[q] = p[0]; d[q + 1] = -p[1]; d[q + 2] = p[2]; d[q + 3] = sz * 2.5; d[q + 4] = I * (ci === 3 ? 0.4 : 0.7); d[q + 5] = 20 + ci; d[q + 6] = 0; d[q + 7] = 0;
+          sprayN++;
+        }
+      }
+      if (sprayN) device.queue.writeBuffer(sprayBuf, 0, spray.data, 0, sprayN * 8);
+    }
     device.queue.writeBuffer(lifePtsUBO, 0, life.update(rigTime, dt, { x: S.x, z: S.z, heading: P.shipHeading * D2R, speed: P.shipSpeed }, lifeBounds));
     if (freeCam) updateCamera(dt); else updateOrbitCamera(dt, rigTime);
     simTime += dt;
@@ -1310,7 +1407,8 @@ async function main() {
 
     const enc = device.createCommandEncoder();
     const cp = enc.beginComputePass(computeDesc);
-    if (needSpectrum) {
+    if (needSpectrum && (rigTime - lastSpecT > 0.25 || rigTime < lastSpecT)) {
+      lastSpecT = rigTime;
       cp.setPipeline(initPipe);
       cp.setBindGroup(0, bgInit);
       cp.dispatchWorkgroups(N / 16, N / 16, C);
@@ -1373,6 +1471,12 @@ async function main() {
       rp.setIndexBuffer(m.ib, 'uint32');
       rp.drawIndexed(m.count);
     }
+    if (trees.count) {
+      rp.setPipeline(treePipe);
+      rp.setBindGroup(0, trees.bg);
+      rp.setVertexBuffer(0, trees.buf);
+      rp.draw(6, trees.count);
+    }
     if (nodeCount) {
       rp.setPipeline(oceanPipe);
       rp.setBindGroup(0, bgOcean[foamCur]);
@@ -1383,6 +1487,12 @@ async function main() {
     rp.setPipeline(skyPipe);
     rp.setBindGroup(0, bgSky);
     rp.draw(3);
+    if (sprayN) {
+      rp.setPipeline(sprayPipe);
+      rp.setBindGroup(0, sprayBG);
+      rp.setVertexBuffer(0, sprayBuf);
+      rp.draw(6, sprayN);
+    }
     drawLightning(rp, fl);
     rp.end();
 
@@ -1401,8 +1511,9 @@ async function main() {
       p.end();
     }
 
-    compData[0] = P.exposure; compData[1] = P.bloom; compData[2] = frameIndex % 64; compData[3] = P.vignette;
-    compData[4] = P.sat; compData[5] = P.contrast; compData[6] = P.warmth; compData[7] = P.rain || 0;
+    const nkC = nightK();   // eyes adapt at night: brighter exposure, colour drains to cool blue-grey
+    compData[0] = P.exposure * (1 + 3.5 * nkC); compData[1] = P.bloom; compData[2] = frameIndex % 64; compData[3] = P.vignette;
+    compData[4] = P.sat * (1 - 0.5 * nkC); compData[5] = P.contrast; compData[6] = P.warmth - 0.35 * nkC; compData[7] = P.rain || 0;
     compData[8] = P.grain; compData[9] = fl.flash; compData[10] = P.lift; compData[11] = rigTime % 1000;
     device.queue.writeBuffer(compUBO, 0, compData);
     const swapTex = ctx.getCurrentTexture();
@@ -1497,6 +1608,7 @@ async function main() {
     landH: landHeight,
     setCam: (m) => setCamMode(m),
     photo: () => { photoReq = true; },
+    sprayN: () => sprayN,
     camMode: () => orbit.mode,
     life: () => life,
     fps: () => liveFps,
