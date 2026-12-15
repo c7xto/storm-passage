@@ -5,7 +5,7 @@
 const BASE = {
   windSpeed: 13, choppy: 1.4, sunElev: 35, veil: 0, foam: 0.4, swellHs: 2, turbidity: 0.035,
   cloudStretch: 1, cloudWarp: 1, cloudScale: 1.0, clouds: 0.48, volBase: 2.2, volTop: 3.2, volErode: 0.9,
-  volSteps: 64, haze: 1.6, exposure: 0.6, volSun: 1.6, volAmb: 0.65, wake: 0.9, mist: 4, contrast: 1.2,
+  volSteps: 64, haze: 1.6, exposure: 0.6, volSun: 1.6, volAmb: 0.65, wake: 0.9, mist: 0.9, contrast: 1.2,
   grain: 0.03, bloom: 0.16, sat: 1.0, warmth: -0.19,
 };
 
@@ -13,8 +13,8 @@ const TELEGRAPH = (v) => v < -0.02 ? 'Astern' : v < 0.03 ? 'Stop' : v < 0.4 ? 'S
 const CTLS = [
   { k: 'throttle', label: 'Throttle', min: -0.3, max: 1, fmt: (v) => `${TELEGRAPH(v)} ${Math.round(Math.abs(v) * 100)}%` },
   { k: 'rudder', label: 'Rudder', min: -35, max: 35, center: true, fmt: (v) => Math.abs(v) < 0.5 ? 'Midships' : `${Math.abs(v).toFixed(0)}° ${v > 0 ? 'stbd' : 'port'}` },
-  { k: 'windSpeed', label: 'Wind', min: 2, max: 20, fmt: (v) => `${v.toFixed(1)} m/s` },
-  { k: 'swellHs', label: 'Swell', min: 0, max: 4, fmt: (v) => `${v.toFixed(1)} m` },
+  { k: 'windSpeed', label: 'Wind', min: 2, max: 28, fmt: (v) => `${v.toFixed(1)} m/s` },
+  { k: 'swellHs', label: 'Swell', min: 0, max: 5, fmt: (v) => `${v.toFixed(1)} m` },
   { k: 'clouds', label: 'Clouds', min: 0.1, max: 0.95, fmt: (v) => `${Math.round(v * 100)}%` },
   { k: 'sunElev', label: 'Sun', min: 4, max: 60, fmt: (v) => `${Math.round(v)}°` },
 ];
@@ -22,8 +22,8 @@ const CTLS = [
 const PRESETS = {
   Calm: { windSpeed: 4, swellHs: 0.5, clouds: 0.3, sunElev: 42 },
   Breeze: { windSpeed: 13, swellHs: 2, clouds: 0.48, sunElev: 35 },
-  Gale: { windSpeed: 17.5, swellHs: 3, clouds: 0.72, sunElev: 28 },
-  Storm: { windSpeed: 20, swellHs: 3.8, clouds: 0.9, sunElev: 22 },
+  Gale: { windSpeed: 19, swellHs: 3.2, clouds: 0.78, sunElev: 26 },
+  Storm: { windSpeed: 26, swellHs: 4.6, clouds: 0.95, sunElev: 18 },
 };
 
 const BEAUFORT = [[0.5, 'Calm'], [1.6, 'Light air'], [3.4, 'Light breeze'], [5.5, 'Gentle breeze'], [8, 'Moderate breeze'],
@@ -43,7 +43,6 @@ function stepHelm(h, throttle, rudder, dt) {
 }
 // Cliff walls (same as main.js) for a simple aground check in live play.
 const BASE_HEADING = 200;
-const CLIFFS = [[-1400, 600, -500, -1400], [650, -1600, 1500, 500]];
 
 const sstep = (a, b, x) => { const u = Math.min(1, Math.max(0, (x - a) / (b - a))); return u * u * (3 - 2 * u); };
 const ease = (u) => u * u * (3 - 2 * u);
@@ -79,7 +78,12 @@ const CSS = `
   .ctl .lab { font-size: 0.8rem; opacity: 0.75; }
   .ctl .val { font-size: 0.8rem; text-align: right; font-variant-numeric: tabular-nums; font-weight: 600; }
   .trk { position: relative; height: 0.32rem; border-radius: 1rem; background: rgba(255,255,255,0.18); cursor: pointer; }
-  .trk::after { content: ""; position: absolute; inset: -0.7rem 0; }
+  .trk::after { content: ""; position: absolute; inset: -1rem 0; }
+  .trk, .chip, .btn { touch-action: none; -webkit-user-select: none; user-select: none; }
+  @media (hover: none) { .chip { padding: 0.6rem 0; } }
+  #dock.min .fold { display: none; }
+  @media (max-width: 700px) { html:not(.reel) #stats { zoom: 0.78; left: 3vw; top: 3vw; } }
+  @media (max-height: 500px) { html:not(.reel) #stats { display: none; } html:not(.reel) #dock { width: min(22rem, 46vw); right: 2vw; bottom: 2vw; zoom: 0.85; } }
   .fill { position: absolute; left: 0; top: 0; bottom: 0; border-radius: 1rem; background: linear-gradient(90deg, #8fd3ff, #ffffff); }
   .th { position: absolute; top: 50%; width: 1.05rem; height: 1.05rem; border-radius: 50%; background: #fff; transform: translate(-50%, -50%);
         box-shadow: 0 0.1rem 0.5rem rgba(0,0,0,0.4); transition: width .12s, height .12s; }
@@ -96,6 +100,17 @@ const CSS = `
   #cursor.down svg { transform: scale(0.86); }
   #ripple { position: fixed; width: 2.6rem; height: 2.6rem; margin: -1.3rem 0 0 -1.3rem; border-radius: 50%; border: 0.12rem solid #fff;
             z-index: 8; pointer-events: none; opacity: 0; }
+  html:not(.reel) #stats { padding-right: 5.8rem; } html.reel #compass { display: none; }
+  #compass { position: absolute; right: 0.8rem; top: 0.75rem; width: 4.4rem; height: 4.4rem; }
+  html.photo .sim { display: none !important; }
+  #photobar { position: fixed; left: 50%; bottom: 1.4rem; transform: translateX(-50%); display: none; gap: 0.6rem; z-index: 7; }
+  html.photo #photobar { display: flex; }
+  #photobar .btn { padding: 0 1.1rem; color: #fff; background: rgba(12,18,26,0.55); backdrop-filter: blur(8px); }
+  #credits { left: 1.4rem; bottom: 1.1rem; font-size: 0.66rem; opacity: 0.55; cursor: pointer; padding: 0.2rem 0.5rem; }
+  #credits .list { display: none; max-width: 26rem; margin-top: 0.4rem; line-height: 1.45; }
+  #credits.open { opacity: 0.9; } #credits.open .list { display: block; }
+  #credits a { color: inherit; }
+  @media (max-width: 700px) { html:not(.reel) #credits { display: none; } }
   #hint { left: 50%; transform: translateX(-50%); top: 1.2rem; font-size: 0.75rem; opacity: 0.65; pointer-events: none; }
   html.reel #hint { display: none; }
   @media (hover: none), (max-width: 700px) { #hint { display: none; } }
@@ -124,19 +139,62 @@ export function initSimUI(SIM, qs) {
       <tr><td>SHIP</td><td><b id="sShip"></b></td></tr>
       <tr><td>ENGINE</td><td><b id="sGpu"></b></td></tr>
     </table>
-    <div class="foot">@zevcodes · real-time FFT ocean</div></div>`);
+    <div class="foot">@zevcodes · real-time FFT ocean</div>
+    <svg id="compass" viewBox="-50 -50 100 100"><circle r="44" fill="none" stroke="rgba(255,255,255,.35)" stroke-width="2"/>
+      <g id="cRing"><text y="-31" text-anchor="middle" font-size="14" font-weight="800" fill="#ff8a7a">N</text>
+        <text x="33" y="5" text-anchor="middle" font-size="11" fill="#fff" opacity=".7">E</text><text y="41" text-anchor="middle" font-size="11" fill="#fff" opacity=".7">S</text>
+        <text x="-33" y="5" text-anchor="middle" font-size="11" fill="#fff" opacity=".7">W</text></g>
+      <path d="M0 -14 L6 10 L0 6 L-6 10 Z" fill="#fff"/>
+      <g id="cWind"><path d="M0 -46 L0 -22 M-5 -28 L0 -21 L5 -28" stroke="#8fd3ff" stroke-width="3.5" fill="none" stroke-linecap="round"/></g></svg></div>`);
   document.body.appendChild(stats);
   const $ = (id) => document.getElementById(id);
+  if (!reel) {
+    // photo mode: hide every panel, keep the camera controls, save the frame as a PNG
+    const bar = html(`<div id="photobar"><div class="btn glass" id="pSave">Save photo</div><div class="btn glass" id="pExit">Exit</div></div>`);
+    document.body.appendChild(bar);
+    const togglePhoto = () => document.documentElement.classList.toggle('photo');
+    bar.querySelector('#pSave').addEventListener('click', () => SIM.photo());
+    bar.querySelector('#pExit').addEventListener('click', togglePhoto);
+    addEventListener('keydown', (e) => { if (e.code === 'KeyP' && e.target.tagName !== 'INPUT') togglePhoto(); });
+    window.__togglePhoto = togglePhoto;
+    // model credits (CC-BY models must be credited)
+    const cr = html(`<div id="credits" class="sim glass">Credits
+      <div class="list">Ocean renderer based on web-ocean by Noniv (MIT). Ship: offshore supply vessel (CC0).<br>
+      Shark, Dolphin, Whale, Fish Tuna by Quaternius (CC0).<br>
+      Flying seagull, Sailboat, Boat by Poly by Google; Yacht, Container Ship by Alex Safayan:
+      <a href="https://creativecommons.org/licenses/by/3.0/" target="_blank" rel="noopener">CC-BY 3.0</a>, via <a href="https://poly.pizza" target="_blank" rel="noopener">Poly Pizza</a>.</div></div>`);
+    cr.addEventListener('click', (e) => { if (e.target.tagName !== 'A') cr.classList.toggle('open'); });
+    document.body.appendChild(cr);
+  }
 
   // ---- dock ----
   const dock = html(`<div id="dock" class="sim glass"><div class="sec">Helm</div><div class="ctls helm"></div><div class="sec">Weather</div><div class="chips"></div><div class="ctls wx"></div>
-    <div class="btns"><div class="btn strike" id="strike">⚡ LIGHTNING STRIKE</div><div class="btn small" id="snd">🔊</div></div></div>`);
+    <div class="btns"><div class="btn strike" id="strike">⚡ LIGHTNING STRIKE</div><div class="btn small" id="snd">🔊</div>${reel ? '' : '<div class="btn small" id="photo" title="Photo mode (P)">📷</div>'}${reel ? '' : '<div class="btn small" id="fold" title="More / fewer controls">▾</div>'}</div></div>`);
   document.body.appendChild(dock);
   const chipEls = {};
   for (const name of Object.keys(PRESETS)) {
     const c = html(`<div class="chip">${name}</div>`);
     c.addEventListener('click', () => tweenTo(PRESETS[name], 1.6));
     dock.querySelector('.chips').appendChild(c); chipEls[name] = c;
+  }
+  if (!reel) {
+    // camera views (keys 1-4, C cycles)
+    const camRow = html(`<div><div class="sec">View</div><div class="chips cams"></div></div>`);
+    dock.insertBefore(camRow, dock.querySelector('.btns'));
+    const camEls = {};
+    for (const [m, label] of [['orbit', 'Orbit'], ['chase', 'Chase'], ['bridge', 'Bridge'], ['drone', 'Drone']]) {
+      const c = html(`<div class="chip">${label}</div>`);
+      c.addEventListener('click', () => { SIM.setCam(m); });
+      camRow.querySelector('.cams').appendChild(c); camEls[m] = c;
+    }
+    setInterval(() => { for (const m in camEls) camEls[m].classList.toggle('on', SIM.camMode() === m); }, 250);
+    // fold the weather and view rows away (starts folded on phones, where the sea needs the room)
+    const secs = dock.querySelectorAll('.sec');
+    for (const el of [secs[1], dock.querySelector('.chips'), dock.querySelector('.ctls.wx'), camRow]) el.classList.add('fold');
+    const fold = $('fold');
+    const setFold = (v) => { dock.classList.toggle('min', v); fold.textContent = v ? '▴' : '▾'; };
+    fold.addEventListener('click', () => setFold(!dock.classList.contains('min')));
+    setFold(matchMedia('(max-width: 700px), (max-height: 500px)').matches);
   }
   const ctl = {};
   for (const c of CTLS) {
@@ -157,7 +215,7 @@ export function initSimUI(SIM, qs) {
   strikeBtn.addEventListener('pointerdown', () => strikeBtn.classList.add('press'));
   addEventListener('pointerup', () => strikeBtn.classList.remove('press'));
   if (!reel) {
-    const hint = html(`<div id="hint" class="sim">W/S throttle · A/D rudder · drag to orbit · scroll to zoom</div>`);
+    const hint = html(`<div id="hint" class="sim">W/S throttle · A/D rudder · drag to orbit · scroll to zoom · 1-4 views · P photo</div>`);
     document.body.appendChild(hint);
   }
 
@@ -172,11 +230,16 @@ export function initSimUI(SIM, qs) {
     SIM.set('volAmb', BASE.volAmb * (1 - 0.35 * storm));
     SIM.set('warmth', BASE.warmth - 0.12 * storm);
     SIM.set('contrast', BASE.contrast + 0.08 * storm);
+    SIM.set('storm', storm);
+    SIM.set('rain', sstep(0.8, 0.94, P.clouds) * sstep(14, 22, P.windSpeed));
+    // whitecap cover follows the measured law W = 3.84e-6 U^3.41 (Monahan & O'Muircheartaigh)
+    const W = (u) => 3.84e-6 * Math.pow(Math.max(u, 0), 3.41);
+    SIM.set('foam', Math.min(1.3, Math.max(0.15, BASE.foam + 6 * (W(P.windSpeed) - W(13)))));
   }
   function setCtl(k, v) {
     const c = ctl[k].c; v = Math.min(c.max, Math.max(c.min, v));
     if (k === 'throttle' || k === 'rudder') P[k] = v; else SIM.set(k, v);
-    if (k === 'clouds') applyDerived();
+    if (k === 'clouds' || k === 'windSpeed') applyDerived();
     refreshCtl(k);
   }
   function refreshCtl(k) {
@@ -211,6 +274,13 @@ export function initSimUI(SIM, qs) {
     $('sHs').textContent = `Hs ${hs.toFixed(1)} m`;
     $('sSwell').textContent = `swell ${P.swellHs.toFixed(1)} m`;
     const S = SIM.ship(), R = 180 / Math.PI;
+    {
+      // compass: ship's head up; the blue arrow shows where the wind blows from, relative to the bow
+      const brg = ((90 - P.shipHeading) % 360 + 360) % 360;
+      const wFrom = ((90 + P.windDir + 180) % 360 + 360) % 360;
+      const ring = $('cRing'), wind = $('cWind');
+      if (ring) { ring.setAttribute('transform', `rotate(${-brg})`); wind.setAttribute('transform', `rotate(${wFrom - brg})`); }
+    }
     $('sShip').textContent = `roll ${(S.roll * R).toFixed(1).padStart(5)}°  pitch ${(S.pitch * R).toFixed(1).padStart(5)}°`;
     const kn = P.shipSpeed * 1.94384, brg = ((90 - P.shipHeading) % 360 + 360) % 360;
     $('sHelm').textContent = `${kn.toFixed(1)} kn`;
@@ -223,6 +293,7 @@ export function initSimUI(SIM, qs) {
 
   // ---- live sound (WebAudio, starts on first interaction) ----
   let ac = null, gSea = null, gWind = null, sndOn = true, noiseBuf = null;
+  if ($('photo')) $('photo').addEventListener('click', () => window.__togglePhoto());
   const sndBtn = $('snd');
   sndBtn.addEventListener('click', () => { sndOn = !sndOn; sndBtn.textContent = sndOn ? '🔊' : '🔇'; audioOn(); if (ac) (sndOn ? ac.resume() : ac.suspend()); });
   function audioOn() {
@@ -238,18 +309,19 @@ export function initSimUI(SIM, qs) {
     gSea = loop('lowpass', 420, 0.5); gWind = loop('bandpass', 700, 0.7);
   }
   addEventListener('pointerdown', audioOn, { once: true });
-  function thunder() {
+  // thunder: sound travels 343 m/s, so a far strike is heard seconds later, quieter and duller
+  function thunder(dist = 0) {
     if (!ac || !sndOn) return;
-    const t = ac.currentTime;
+    const t = ac.currentTime + dist / 343, far = 1 / (1 + dist / 1500);
     const crack = ac.createBufferSource(); crack.buffer = noiseBuf;
     const hp = ac.createBiquadFilter(); hp.type = 'highpass'; hp.frequency.value = 900;
-    const gc = ac.createGain(); gc.gain.setValueAtTime(0.9, t); gc.gain.exponentialRampToValueAtTime(0.001, t + 0.35);
+    const gc = ac.createGain(); gc.gain.setValueAtTime(0.9 * far * far + 0.001, t); gc.gain.exponentialRampToValueAtTime(0.001, t + 0.35);
     crack.connect(hp).connect(gc).connect(ac.destination); crack.start(t); crack.stop(t + 0.4);
     const boom = ac.createBufferSource(); boom.buffer = noiseBuf; boom.loop = true;
-    const lp = ac.createBiquadFilter(); lp.type = 'lowpass'; lp.frequency.value = 140;
-    const gb = ac.createGain(); gb.gain.setValueAtTime(0, t); gb.gain.linearRampToValueAtTime(2.6, t + 0.05);
-    gb.gain.exponentialRampToValueAtTime(0.001, t + 5.5);
-    boom.connect(lp).connect(gb).connect(ac.destination); boom.start(t); boom.stop(t + 5.6);
+    const lp = ac.createBiquadFilter(); lp.type = 'lowpass'; lp.frequency.value = 70 + 70 * far;
+    const gb = ac.createGain(); gb.gain.setValueAtTime(0, t); gb.gain.linearRampToValueAtTime(2.6 * far, t + 0.05 + 0.4 * (1 - far));
+    gb.gain.exponentialRampToValueAtTime(0.001, t + 5.5 + 3 * (1 - far));
+    boom.connect(lp).connect(gb).connect(ac.destination); boom.start(t); boom.stop(t + 8.6);
   }
   function updateSound() {
     if (!ac) return;
@@ -273,14 +345,15 @@ export function initSimUI(SIM, qs) {
     if (lt || rt) { rudderByKey = true; setCtl('rudder', P.rudder + (rt ? 45 : -45) * dt); }
     else if (rudderByKey) { const r = P.rudder; setCtl('rudder', Math.sign(r) * Math.max(0, Math.abs(r) - 35 * dt)); if (Math.abs(P.rudder) < 0.01) rudderByKey = false; }
     stepHelm(helm, P.throttle, P.rudder, dt);
-    // aground: stop when the bow is about to touch a cliff wall
+    // aground: the keel (4.5 m draft) drags on the bottom just ahead of the bow and the ship grinds to a halt
     const S = SIM.ship(), fx = Math.cos(helm.heading * Math.PI / 180), fz = -Math.sin(helm.heading * Math.PI / 180);
     aground = Math.max(0, aground - dt);
-    for (const [x0, z0, x1, z1] of CLIFFS) {
-      const dx = x1 - x0, dz = z1 - z0, L2 = dx * dx + dz * dz;
-      const u = Math.max(0, Math.min(1, ((S.x - x0) * dx + (S.z - z0) * dz) / L2));
-      const cx = x0 + dx * u - S.x, cz = z0 + dz * u - S.z, d = Math.hypot(cx, cz);
-      if (d < 85 && (cx * fx + cz * fz) * Math.sign(helm.v) > 0) { helm.v = 0; if (P.throttle * Math.sign(cx * fx + cz * fz) > 0) setCtl('throttle', 0); aground = 2.5; }
+    const sv = Math.sign(helm.v) || 1;
+    if (SIM.landH(S.x + fx * sv * 42, S.z + fz * sv * 42) > -4.5) {
+      helm.v *= Math.max(0, 1 - dt * 3);
+      if (Math.abs(helm.v) < 0.3) helm.v = 0;
+      if (P.throttle * sv > 0) setCtl('throttle', 0);
+      aground = 2.5;
     }
     if (Math.abs(helm.v) > 0.3 || up || dn || lt || rt) SIM.orbit.idle = 0;
   }
@@ -290,7 +363,16 @@ export function initSimUI(SIM, qs) {
   let nextAuto = 4;
   function autoLightning(t) {
     if (scripted || P.clouds < 0.8 || P.windSpeed < 15) { nextAuto = t + 3; return; }
-    if (t > nextAuto) { doStrike(); nextAuto = t + 6 + Math.random() * 7; }
+    if (t > nextAuto) {
+      // most strikes land out at sea, 0.8 to 6 km away; now and then one finds the mast
+      if (Math.random() < 0.15) doStrike();
+      else {
+        const S = SIM.ship(), a = Math.random() * Math.PI * 2, d = 800 + Math.random() * 5200;
+        SIM.strike(0.03, [S.x + Math.cos(a) * d, S.z + Math.sin(a) * d]);
+        thunder(d);
+      }
+      nextAuto = t + 5 + Math.random() * 8;
+    }
   }
 
   // ---- per-frame hook ----

@@ -1,6 +1,7 @@
 // Ocean surface + sky background rendering.
 import { FRAME_WGSL, ATMO_CORE_WGSL, ENV_MIPS, ENV_SIZE, N, CASCADES } from './common.js';
 import { SKY_RENDER_FUNCS, SKY_CLOUD_FUNCS } from './sky.js';
+import { LAND_SIZE } from '../world.js';
 
 const RENDER_BINDINGS = /* wgsl */ `
 @group(0) @binding(0) var<uniform> F: Frame;
@@ -151,7 +152,16 @@ export const OCEAN = FRAME_WGSL + ATMO_CORE_WGSL + RENDER_BINDINGS + /* wgsl */ 
 @group(0) @binding(9) var sampR: sampler;
 @group(0) @binding(10) var foamWorld: texture_2d_array<f32>;
 @group(0) @binding(11) var<storage, read> sunVis: array<f32, 4>;
+@group(0) @binding(12) var wakeWave: texture_2d<f32>;
+@group(0) @binding(13) var wakeTrail: texture_2d<f32>;
+@group(0) @binding(14) var landTex: texture_2d<f32>;
 ` + SKY_RENDER_FUNCS + /* wgsl */ `
+// sea-floor / land height (m) at a world position; deep water outside the map
+fn landH(xz: vec2f) -> f32 {
+  let uv = xz / ${LAND_SIZE}.0 + 0.5;
+  if (any(uv < vec2f(0.0)) || any(uv > vec2f(1.0))) { return -60.0; }
+  return textureSampleLevel(landTex, sampC, uv, 0.0).r;
+}
 const ENV_MAXMIP: f32 = ${ENV_MIPS - 1}.0;
 const ENV_TEXELS_PER_RAD: f32 = ${ENV_SIZE}.0 / 1.5708;
 const TEX_N: f32 = ${N}.0;
@@ -182,6 +192,11 @@ struct VSOut {
       disp += textureSampleLevel(dispTex, sampR, xz * F.cascInvL[c >> 2u][c & 3u], c, lod).xyz;
     }
   }
+  let ww = wakeW(xz);
+  if (ww > 0.0) { disp.y += textureSampleLevel(wakeWave, sampR, xz / F.wake.z, 0.0).r * ww * F.wake2.w; }
+  // waves shrink over shallow water (and stay out of the land)
+  let shoal = clamp((-landH(xz) - 0.5) / 18.0, 0.12, 1.0);
+  disp *= vec3f(shoal, shoal, shoal);
   var o: VSOut;
   let world = vec3f(xz.x + disp.x, disp.y, xz.y + disp.z);
   o.rel = world - F.camPos.xyz;
@@ -189,6 +204,12 @@ struct VSOut {
   o.xz = xz;
   o.height = disp.y;
   return o;
+}
+
+// ship wake window: weight 1 inside, fading to 0 at the window edge
+fn wakeW(xz: vec2f) -> f32 {
+  let d = abs(xz - F.wake.xy);
+  return F.wake.w * (1.0 - smoothstep(0.40 * F.wake.z, 0.48 * F.wake.z, max(d.x, d.y)));
 }
 
 fn fresnelWater(c: f32) -> f32 {
@@ -225,9 +246,19 @@ fn foamPattern(xz: vec2f, t: f32) -> f32 {
   // wind gusts ("cat's paws"): patches where the short ripples are stronger or calmer
   let gustN = textureSample(foamTex, sampR, xz * 0.011 + F.windP[0].xy * (F.camPos.w * 0.0004)).b;
   let gust = mix(0.35, 1.2, smoothstep(0.3, 0.72, gustN));
+  // ship wake: Kelvin wave slopes + turbulent trail (aerated, ripple-smoothed water)
+  let ww = wakeW(xz);
+  let wv = textureSample(wakeWave, sampR, xz / F.wake.z) * ww;
+  let wt = textureSample(wakeTrail, sampR, xz / F.wake.z) * ww;
+  // ragged trail edges: low-frequency noise eats into the band
+  let edgeN = textureSample(foamTex, sampR, xz * 0.012 + vec2f(0.53, 0.29)).r;
+  let trail = smoothstep(0.0, 1.0, clamp(wt.r * F.wake2.x * 1.8, 0.0, 1.0) * (0.55 + 0.9 * edgeN));
+  let slick = smoothstep(0.02, 0.35, trail) * F.wake2.y * (0.25 + 0.6 * exp(-wt.b / 60.0));
   for (var c = 0u; c < ${CASCADES}u; c++) {
     let uv = xz * F.cascInvL[c >> 2u][c & 3u];
-    let gk = mix(1.0, gust, select(0.0, select(0.5, 1.0, c >= 4u), c >= 3u));
+    var gk = mix(1.0, gust, select(0.0, select(0.5, 1.0, c >= 4u), c >= 3u));
+    // turbulence behind a ship flattens the short wind ripples: a smoother, darker lane
+    gk *= 1.0 - slick * select(0.0, select(0.45, 0.8, c >= 4u), c >= 3u);
     let dv = textureSample(derivTex, sampR, uv, c) * gk;
     let mv = textureSample(momTex, sampR, uv, c) * (gk * gk);
     let av = textureSample(dispTex, sampR, uv, c) * gk;
@@ -243,7 +274,8 @@ fn foamPattern(xz: vec2f, t: f32) -> f32 {
 
   // slope statistics (LEAN): add unresolved capillary roughness + sun disk size
   // unresolved roughness; grows with distance to reach Cox-Munk-like totals in the far sheen
-  let unres = F.waterCol.w + 0.0035 * smoothstep(30.0, 500.0, dist);
+  let unres = (F.waterCol.w + 0.0035 * smoothstep(30.0, 500.0, dist)) * (1.0 - 0.6 * slick);
+  s += wv.yz * F.wake2.w;
   cov.x += unres;
   cov.y += unres;
   let jx = max(1.0 + jxx, 0.15);
@@ -324,6 +356,21 @@ fn foamPattern(xz: vec2f, t: f32) -> f32 {
   let fwl = mix(fw1, fw0, w0) * w1;
   let fresh = clamp((F.foamP.x - J) * F.foamP.y, 0.0, 1.0);
   var cover = clamp((max(fwl.r, fresh * (1.0 - w1 * 0.7)) + fwl.g * 0.6) * F.foamP.z, 0.0, 1.5);
+  // wake foam: dense white water near the ship, breaking into patches and streaks along the trail
+  // churned white water right behind the ship breaks up into patches; the older trail keeps only
+  // sparse foam streaks and patches, its ragged edges eaten by the surrounding sea
+  let n1 = textureSample(foamTex, sampR, xz * 0.031 + vec2f(0.31, 0.17)).r;
+  let n2 = textureSample(foamTex, sampR, xz * 0.083 + vec2f(0.77, 0.41)).g;
+  let rag = n1 * 0.65 + n2 * 0.35;
+  let wFresh = smoothstep(0.3, 0.95, clamp(wt.g * F.wake2.x * 1.8, 0.0, 1.0) * (0.4 + 1.1 * rag));
+  let young = exp(-wt.b / 22.0);
+  let trailFoam = smoothstep(0.7, 1.0, trail * (0.25 + 1.0 * rag)) * (0.05 + 0.32 * young);
+  cover = max(cover, wFresh * 1.3 + trailFoam);
+  // rain hitting the sea: tiny short-lived splash specks
+  if (F.storm.y > 0.01) {
+    let rs = textureSample(foamTex, sampR, xz * 0.7 + vec2f(F.storm.w * 0.37, F.storm.w * -0.29)).r;
+    cover = max(cover, smoothstep(0.9, 0.99, rs) * F.storm.y * 0.6);
+  }
   // aged foam breaks into wind-aligned streaks; fresh crest foam stays dense
   let wd = F.windP[0].xy;
   let ws = vec2f(dot(xz, wd), dot(xz, vec2f(-wd.y, wd.x)));
@@ -342,6 +389,19 @@ fn foamPattern(xz: vec2f, t: f32) -> f32 {
   // submerged bubbles brighten and tint the water just beneath foam
   body += F.sssCol.rgb * (sunE * 0.05 + ambient * 0.35) * clamp(cover, 0.0, 1.0);
   body += vec3f(0.10, 0.32, 0.30) * skyUp * fwl.g * 0.35;
+  // aerated wake water: bubble clouds under the surface glow pale turquoise, strongest when young
+  let aer = smoothstep(0.2, 1.0, trail * (0.35 + 0.9 * rag)) * F.wake2.z * (0.06 + 0.94 * exp(-wt.b / 14.0));
+  body = mix(body, vec3f(0.075, 0.25, 0.24) * (skyHemi * 1.2 + sunE * max(Ld.y, 0.0) * 0.45), clamp(aer * 0.6, 0.0, 0.6));
+  // shallow water near the islands: sandy turquoise, and surf where the waves run up the shore
+  let depth = -landH(xz);
+  let sn = textureSample(foamTex, sampR, xz * 0.045 + vec2f(0.13, 0.71)).r;
+  if (depth < 30.0) {
+    let sh = 1.0 - smoothstep(1.0, 22.0, depth);
+    body = mix(body, vec3f(0.06, 0.20, 0.17) * (skyHemi * 1.4 + sunE * max(Ld.y, 0.0) * 0.7), sh * 0.75);
+    let band = 0.5 + 0.5 * sin(depth * 1.6 - F.storm.w * 1.3 + sn * 4.0);
+    let surf = (1.0 - smoothstep(0.4, 4.5, depth + sn * 2.0)) * (0.55 + 0.45 * band) + (1.0 - smoothstep(0.0, 1.2, depth)) * 0.6;
+    foamMask = max(foamMask, clamp(surf * smoothstep(0.2, 0.7, pat + sn * 0.4), 0.0, 1.0));
+  }
   // bubbly brightness variation inside the foam
   let bub = textureSample(foamTex, sampR, xz * 1.9 + vec2f(0.21, 0.53)).g;
   let foamAlb = vec3f(0.82, 0.87, 0.92) * (0.78 + 0.3 * bub);
@@ -360,6 +420,7 @@ fn foamPattern(xz: vec2f, t: f32) -> f32 {
     if (F.post.w > 4.5 && F.post.w < 5.5) { return vec4f(body * (1.0 - Fr), 1.0); }
     if (F.post.w > 5.5 && F.post.w < 6.5) { return vec4f(foamLit, 1.0); }
     if (F.post.w > 6.5 && F.post.w < 7.5) { return vec4f(skyUp, 1.0); }
+    if (F.post.w > 7.5 && F.post.w < 8.5) { return vec4f(length(wv.yz) * 2.0, 0.5 + wv.r * 0.5, 0.5 - wv.r * 0.5, 1.0) * 0.3; }
     return vec4f(fwl.r, fwl.g, fresh, 1.0) * 0.2;
   }
   var col = body * (1.0 - Fr) + refl * Fr + spec;

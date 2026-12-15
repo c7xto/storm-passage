@@ -32,6 +32,11 @@ struct Frame {
   vcl:      vec4f,     // volumetric clouds: enable, base km, top km, extinction per km
   vcl2:     vec4f,     // steps, detail erosion, ambient gain, sun gain
   bolt:     vec4f,     // lightning: x, z (camera relative), strike height, intensity
+  wake:     vec4f,     // wake window centre x, z, size (m), enabled
+  wake2:    vec4f,     // trail visibility, slick strength, aeration, wave height gain
+  storm:    vec4f,     // storm 0..1, rain 0..1, visibility (m), time
+  shipP:    vec4f,     // ship x, z, forward x, forward z
+  shipP2:   vec4f,     // half length, half beam, waterline height, -
 };
 `;
 

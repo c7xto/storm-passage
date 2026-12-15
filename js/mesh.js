@@ -22,6 +22,7 @@ struct Mesh {
   p: vec4f,           // use shadow, rock detail, flash, mist
   q: vec4f,           // flash position (camera relative) xyz, flash radius
   r: vec4f,           // has textures, recolour, recolour deck height (model units), -
+  s: vec4f,           // vertex animation: kind (1 swim sideways, 2 swim up-down, 3 flap), phase, amplitude, length
 };
 @group(0) @binding(8) var<uniform> M: Mesh;
 @group(0) @binding(9) var texBase: texture_2d<f32>;
@@ -42,10 +43,25 @@ struct VO {
   @location(6) uv: vec2f,
 };
 
+// body flex for swimming animals (head at +x) and wing beats for birds (wings along z)
+fn animate(pos: vec3f) -> vec3f {
+  var p = pos;
+  let L = max(M.s.w, 1e-3);
+  if (M.s.x > 0.5 && M.s.x < 2.5) {
+    let u = clamp(0.5 - p.x / L, 0.0, 1.0);          // 0 at the head, 1 at the tail
+    let b = sin(M.s.y - u * 5.5) * M.s.z * L * (0.15 + u * u);
+    if (M.s.x < 1.5) { p.z += b; } else { p.y += b; }
+  } else if (M.s.x > 2.5) {
+    let s = clamp(abs(p.z) / (0.5 * L), 0.0, 1.0);
+    p.y += sin(M.s.y) * M.s.z * 0.5 * L * s * s;
+  }
+  return p;
+}
 @vertex fn vs(@location(0) pos: vec3f, @location(1) nrm: vec3f, @location(2) col: vec3f, @location(3) rm: vec2f, @location(4) uv: vec2f) -> VO {
   var o: VO;
-  let r = M.rot * vec4f(pos, 1.0);
-  o.rel = (M.model * vec4f(pos, 1.0)).xyz;
+  let p = animate(pos);
+  let r = M.rot * vec4f(p, 1.0);
+  o.rel = (M.model * vec4f(p, 1.0)).xyz;
   o.pos = F.viewProj * vec4f(o.rel, 1.0);
   o.n = (M.rot * vec4f(nrm, 0.0)).xyz;
   o.col = col;
@@ -124,7 +140,26 @@ fn hue(c: vec3f) -> vec2f {   // (hue 0..1, saturation)
     N = normalize(T * inv * tn.x + B * inv * tn.y + N * tn.z);
   }
   rough = clamp(rough, 0.06, 1.0);
-  if (M.p.y > 0.5) {
+  if (M.p.y > 1.5) {
+    // island terrain: wet rock at the waterline, sand on gentle shores, forest on slopes, rock on steep faces
+    let wp = in.rel + F.camPos.xyz;
+    let n = rockNoise(wp);
+    let rock = vec3f(0.15, 0.14, 0.12) * (0.6 + 0.8 * smoothstep(-0.6, 0.8, n));
+    let canopy = gnoise(wp.xz * 0.09) * 0.6 + gnoise(wp.xz * 0.31 + vec2f(5.1, 2.7)) * 0.4;
+    let patchN = gnoise(wp.xz * 0.004 + vec2f(1.7, 9.2));
+    var forest = mix(vec3f(0.022, 0.04, 0.014), vec3f(0.06, 0.075, 0.025), smoothstep(-0.4, 0.6, patchN));
+    forest *= 0.55 + 0.75 * smoothstep(-0.5, 0.7, canopy);
+    let grassy = mix(vec3f(0.09, 0.1, 0.04), vec3f(0.16, 0.14, 0.07), smoothstep(-0.3, 0.7, patchN));
+    let sand = vec3f(0.46, 0.40, 0.29) * (0.85 + 0.2 * n);
+    let up = N.y;
+    let veg = smoothstep(0.62, 0.8, up + n * 0.08) * (1.0 - smoothstep(220.0, 420.0, wp.y + n * 40.0));
+    var t = mix(rock, mix(forest, grassy, smoothstep(140.0, 260.0, wp.y + n * 30.0)), veg);
+    let beach = (1.0 - smoothstep(2.5, 7.0, wp.y + n * 2.5)) * smoothstep(0.8, 0.93, up);
+    t = mix(t, sand, beach);
+    t *= mix(0.45, 1.0, smoothstep(-0.5, 1.8, wp.y));       // wet, dark at the waterline
+    albedo = t;
+    rough = mix(0.95, 0.5, 1.0 - smoothstep(-0.5, 1.2, wp.y));
+  } else if (M.p.y > 0.5) {
     // cliffs: layered rock with lighter weathered ledges and darker wet streaks
     let wp = in.rel + F.camPos.xyz;
     let n = rockNoise(wp);

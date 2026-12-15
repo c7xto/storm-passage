@@ -69,7 +69,7 @@ fn tap(uv: vec2f) -> vec3f { return textureSampleLevel(src, samp, uv, 0.0).rgb; 
 `;
 
 export const COMPOSITE = FS_TRI + /* wgsl */ `
-struct P { p: vec4f, q: vec4f, r: vec4f };  // p: exposure, bloom, frame, vignette; q: saturation, contrast, warmth, -; r: grain, flash, lift, -
+struct P { p: vec4f, q: vec4f, r: vec4f };  // p: exposure, bloom, frame, vignette; q: saturation, contrast, warmth, rain; r: grain, flash, lift, time
 @group(0) @binding(0) var hdr: texture_2d<f32>;
 @group(0) @binding(1) var bloom: texture_2d<f32>;
 @group(0) @binding(2) var samp: sampler;
@@ -102,6 +102,20 @@ fn agxLook(v: vec3f, sat: f32, power: f32) -> vec3f {
   let p = pow(max(v, vec3f(0.0)), vec3f(power));
   return l + sat * (p - l);
 }
+fn h11(x: f32) -> f32 { return fract(sin(x * 12.9898) * 43758.5453); }
+// one layer of falling rain streaks in screen space (y down); sc = columns per screen height
+fn rainLayer(p: vec2f, t: f32, sc: f32, sp: f32, len: f32) -> f32 {
+  var q = vec2f(p.x + p.y * 0.16, p.y) * vec2f(sc, sc * 0.09);
+  let col = floor(q.x);
+  q.y -= t * sp + h11(col) * 13.0;
+  let cy = floor(q.y);
+  let h = h11(col * 3.7 + cy * 57.3);
+  let fx = fract(q.x) - 0.5 + (h - 0.5) * 0.7;
+  let fy = fract(q.y);
+  let w = 1.0 - smoothstep(0.02, 0.09, abs(fx));
+  let l = smoothstep(0.0, 0.06, fy) * (1.0 - smoothstep(len * 0.5, len, fy));
+  return w * l * step(0.6, h) * (0.3 + 0.7 * fract(h * 7.31));
+}
 fn ign(p: vec2f) -> f32 { return fract(52.9829189 * fract(dot(p, vec2f(0.06711056, 0.00583715)))); }
 
 @fragment fn fs(in: VO) -> @location(0) vec4f {
@@ -111,8 +125,16 @@ fn ign(p: vec2f) -> f32 { return fract(52.9829189 * fract(dot(p, vec2f(0.0671105
   // the up-chain accumulates 8 blur levels
   let b = textureSampleLevel(bloom, samp, in.uv, 0.0).rgb * (1.0 / 8.0);
   c = mix(c, b, U.p.y);
-  c *= U.p.x * (1.0 + U.r.y);
+  c *= U.p.x * (1.0 + 0.5 * U.r.y);
   c += vec3f(0.75, 0.82, 1.0) * U.r.y * 0.08;
+  // rain: three depths of streaks, lit by the blurred scene around them
+  if (U.q.w > 0.001) {
+    let sp = in.pos.xy / dims.y;
+    let t = U.r.w;
+    let r = rainLayer(sp, t, 55.0, 7.0, 0.45) * 0.5 + rainLayer(sp + 0.31, t, 120.0, 11.0, 0.4) * 0.3 + rainLayer(sp + 0.67, t, 240.0, 16.0, 0.35) * 0.18;
+    let amb = dot(b, vec3f(0.2126, 0.7152, 0.0722)) * U.p.x;
+    c += vec3f(0.85, 0.9, 1.0) * r * U.q.w * (0.03 + 0.3 * amb) / max(U.p.x, 0.05);
+  }
   // subtle vignette
   let d = (in.uv - 0.5) * vec2f(dims.x / dims.y, 1.0);
   c *= 1.0 - U.p.w * dot(d, d);

@@ -6,8 +6,11 @@ import { N, CASCADES, SKY_W, SKY_H, ENV_SIZE, ENV_MIPS, FRAME_WGSL as FRAME_WGSL
 import { SIM_INIT, SIM_EVOLVE, FFT_ROWS, FFT_COLS, SIM_MIPS, FOAM_TEX, RGBA8_MIPS, FOAM_UPDATE, ARRAY16_MIPS, FOAM_RES } from './wgsl/sim.js';
 import { TRANS_LUT, MS_LUT, SKYVIEW_LUT, ENV_CUBE, CUBE_MIPS, SUN_VIS } from './wgsl/sky.js';
 import { OCEAN, SKY_BG, HEIGHT_PROBE, SHIP_PROBE } from './wgsl/ocean.js';
-import { MESH_WGSL, STRIDE, placeholderShip, cliffWall, flattenThree, normalizeShip } from './mesh.js';
+import { MESH_WGSL, STRIDE, placeholderShip, flattenThree, normalizeShip } from './mesh.js';
+import { ISLANDS, islandMesh, landHeight, landHeightMap, LAND_RES } from './world.js';
+import { makeLife, MODELS, PROBE_N } from './life.js';
 import { RIGS } from './rigs.js';
+import { WAKE_SIZE, WAKEH_RES, TRAIL_RES, WAKE_SRC, WAKE_WAVES, WAKE_TRAIL, makeWakeSources } from './wake.js';
 import { BLOOM_DOWN, BLOOM_UP, COMPOSITE } from './wgsl/post.js';
 
 const qs = new URLSearchParams(location.search);
@@ -47,6 +50,11 @@ export const P = {
   heel: 0,             // deg of roll added in turns (set by the helm)
   mist: 2.0,           // low sea mist density
   wake: 0.55,
+  wakeWaves: 1.0,     // Kelvin wave height gain
+  wakeSlick: 1.0,     // smoothing of ripples inside the trail
+  wakeAer: 1.0,       // turquoise aerated water in the trail
+  wakeDecay: 0.010,   // trail fade 1/s
+  wakeFreshDecay: 0.30,
   recolor: 1, deckY: 3.3, bootH: -0.6,
   sat: 1.05, contrast: 1.06, warmth: -0.19, grain: 0.035, lift: 0.0, vignette: 0.10,
   strikeT: -1,         // rig time of a lightning strike (s); < 0 = none
@@ -245,6 +253,20 @@ async function main() {
   });
   const bgFoamUpd = [0, 1].map((i) => bg(foamUpdPipe, [{ buffer: foamUBO }, lvl(foamW[1 - i], 0), lvl(foamW[i], 0),
     fullArr(dispTex), fullArr(derivTex), samplerSim, samplerSim], 'foamupd' + i));
+  // ship wake: Kelvin wave grid (recomputed each frame) + persistent trail (ping-pong)
+  const [wakeWavePipe, wakeTrailPipe] = await Promise.all([computePipe(WAKE_WAVES, 'wake waves'), computePipe(WAKE_TRAIL, 'wake trail')]);
+  const wakeUBO = mkBuf(112, GU.UNIFORM | GU.COPY_DST, 'wake ubo');
+  const wakeUArr = new ArrayBuffer(112), wakeUF = new Float32Array(wakeUArr), wakeUI = new Int32Array(wakeUArr);
+  const wakeSrcBuf = mkBuf(WAKE_SRC * 16, GU.STORAGE | GU.COPY_DST, 'wake sources');
+  const wakeSrc = makeWakeSources();
+  const wakeH = device.createTexture({ label: 'wake waves', size: [WAKEH_RES, WAKEH_RES], format: 'rgba16float',
+    usage: TU.TEXTURE_BINDING | TU.STORAGE_BINDING });
+  const wakeT = [0, 1].map((i) => device.createTexture({ label: 'wake trail ' + i, size: [TRAIL_RES, TRAIL_RES],
+    format: 'rgba16float', usage: TU.TEXTURE_BINDING | TU.STORAGE_BINDING }));
+  const bgWakeWave = bg(wakeWavePipe, [{ buffer: wakeUBO }, { buffer: wakeSrcBuf }, wakeH.createView()], 'wake waves');
+  const bgWakeTrail = [0, 1].map((i) => bg(wakeTrailPipe, [{ buffer: wakeUBO }, wakeT[1 - i].createView(), wakeT[i].createView(),
+    wakeH.createView()], 'wake trail ' + i));
+  let wakeSnapT = null, wakeCx = 0, wakeCz = 0;
   const bgFoamMips = [0, 1].map((i) => {
     const out = [];
     for (let m = 1; m < FOAMW_MIPS; m++) out.push(bg(arr16MipPipe, [lvl(foamW[i], m - 1), lvl(foamW[i], m)]));
@@ -274,7 +296,7 @@ async function main() {
     magFilter: 'linear', minFilter: 'linear', mipmapFilter: 'linear',
     addressModeU: 'repeat', addressModeV: 'repeat', maxAnisotropy: 16,
   });
-  const frameUBO = mkBuf(432, GU.UNIFORM | GU.COPY_DST, 'frame ubo');
+  const frameUBO = mkBuf(512, GU.UNIFORM | GU.COPY_DST, 'frame ubo');
   const sunVisBuf = mkBuf(16, GU.STORAGE, 'sun visibility');
   const transView = transLUT.createView();
   const msView = msLUT.createView();
@@ -335,9 +357,12 @@ async function main() {
     fragment: { module: compMod, entryPoint: 'fs', targets: [{ format: swapFormat }] },
   });
 
+  // land height map: the ocean reads it for shallow water, surf and calmer waves near shore
+  const landTex = device.createTexture({ size: [LAND_RES, LAND_RES], format: 'r16float', usage: TU.TEXTURE_BINDING | TU.COPY_DST });
+  device.queue.writeTexture({ texture: landTex }, landHeightMap(), { bytesPerRow: LAND_RES * 2 }, [LAND_RES, LAND_RES]);
   const bgOcean = [0, 1].map((i) => bg(oceanPipe, [{ buffer: frameUBO }, transView, skyView, sampClamp,
     fullArr(dispTex), fullArr(derivTex), fullArr(momTex), foamTex.createView(), envCubeView, sampRepeat,
-    fullArr(foamW[i]), { buffer: sunVisBuf }], 'ocean' + i));
+    fullArr(foamW[i]), { buffer: sunVisBuf }, wakeH.createView(), wakeT[i].createView(), landTex.createView()], 'ocean' + i));
   const bgSky = bg(skyPipe, [{ buffer: frameUBO }, transView, skyView, sampClamp], 'sky');
 
   // ---- opaque meshes: ship + cliffs ----
@@ -390,8 +415,8 @@ async function main() {
     device.queue.writeBuffer(vb, 0, mesh.verts);
     const ib = mkBuf(Math.ceil(mesh.idx.byteLength / 4) * 4, GU.INDEX | GU.COPY_DST, label + ' ib');
     device.queue.writeBuffer(ib, 0, mesh.idx);
-    const ubo = mkBuf(240, GU.UNIFORM | GU.COPY_DST, label + ' ubo');
-    const u = new Float32Array(60);
+    const ubo = mkBuf(256, GU.UNIFORM | GU.COPY_DST, label + ' ubo');
+    const u = new Float32Array(64);
     const bgm = device.createBindGroup({ layout: meshBGL, entries: [
       { binding: 0, resource: { buffer: frameUBO } }, { binding: 1, resource: transView }, { binding: 2, resource: skyView },
       { binding: 3, resource: sampClamp }, { binding: 4, resource: envCubeView }, { binding: 5, resource: { buffer: sunVisBuf } },
@@ -399,13 +424,22 @@ async function main() {
       { binding: 9, resource: tv.base || white1.createView() }, { binding: 10, resource: tv.mr || white1.createView() },
       { binding: 11, resource: tv.nrm || flatN1.createView() }, { binding: 12, resource: sampTex }] });
     const bgs = device.createBindGroup({ layout: shadowPipe.getBindGroupLayout(0), entries: [{ binding: 8, resource: { buffer: ubo } }] });
-    return { vb, ib, ubo, u, bgm, bgs, count: mesh.idx.length, bounds: mesh.bounds, top: mesh.top, hasTex: !!tv.base, scale: mesh.scale || 1 };
+    return { vb, ib, ubo, u, bgm, bgs, count: mesh.idx.length, bounds: mesh.bounds, top: mesh.top, hasTex: !!tv.base, scale: mesh.scale || 1, tv };
+  }
+  // another copy of a loaded mesh: shares the vertex/index buffers, has its own transform
+  function makeInstance(base, label) {
+    const ubo = mkBuf(256, GU.UNIFORM | GU.COPY_DST, label + ' ubo');
+    const tv = base.tv || {};
+    const bgm = device.createBindGroup({ layout: meshBGL, entries: [
+      { binding: 0, resource: { buffer: frameUBO } }, { binding: 1, resource: transView }, { binding: 2, resource: skyView },
+      { binding: 3, resource: sampClamp }, { binding: 4, resource: envCubeView }, { binding: 5, resource: { buffer: sunVisBuf } },
+      { binding: 6, resource: shadowView }, { binding: 7, resource: shadowSamp }, { binding: 8, resource: { buffer: ubo } },
+      { binding: 9, resource: tv.base || white1.createView() }, { binding: 10, resource: tv.mr || white1.createView() },
+      { binding: 11, resource: tv.nrm || flatN1.createView() }, { binding: 12, resource: sampTex }] });
+    return { ...base, ubo, u: new Float32Array(64), bgm };
   }
   let ship = makeMesh(placeholderShip(), 'ship');
-  const cliffs = [
-    makeMesh(cliffWall({ x0: -1400, z0: 600, x1: -500, z1: -1400, height: 170, depth: 45, seed: 3 }), 'cliffL'),
-    makeMesh(cliffWall({ x0: 650, z0: -1600, x1: 1500, z1: 500, height: 190, depth: 50, seed: 7 }), 'cliffR'),
-  ];
+  const cliffs = ISLANDS.map((isl, i) => makeMesh(islandMesh(isl, isl.r > 2000 ? 170 : 230), 'island' + i));
   const shipUrl = qs.get('ship') || (qs.get('noship') === '1' ? '' : 'assets/ship/osv.glb');
   if (!qs.has('ship') && shipUrl) { qs.set('shipLen', qs.get('shipLen') || '62'); qs.set('draft', qs.get('draft') || '4.5'); qs.set('flip', qs.get('flip') || '1'); }
   if (shipUrl) {
@@ -430,6 +464,32 @@ async function main() {
   const shipProbeRead = mkBuf(64, GU.MAP_READ | GU.COPY_DST, 'ship probe read');
   const bgShipProbe = bg(shipProbePipe, [{ buffer: frameUBO }, fullArr(dispTex), samplerSim, { buffer: shipPtsUBO }, { buffer: shipProbeOut }], 'shipprobe');
   const shipLocal = [];   // (u, v) of the probe points in ship coordinates
+  // the same probe, 64 points, for boats and animals
+  const lifeProbePipe = await computePipe(SHIP_PROBE.replace('array<vec4f, 8>', 'array<vec4f, 32>').replace('array<f32, 16>', 'array<f32, 64>').replace('@workgroup_size(16)', '@workgroup_size(64)'), 'life probe');
+  const lifePtsUBO = mkBuf(PROBE_N * 8, GU.UNIFORM | GU.COPY_DST, 'life pts');
+  const lifeProbeOut = mkBuf(PROBE_N * 4, GU.STORAGE | GU.COPY_SRC, 'life probe out');
+  const lifeProbeRead = mkBuf(PROBE_N * 4, GU.MAP_READ | GU.COPY_DST, 'life probe read');
+  const bgLifeProbe = bg(lifeProbePipe, [{ buffer: frameUBO }, fullArr(dispTex), samplerSim, { buffer: lifePtsUBO }, { buffer: lifeProbeOut }], 'lifeprobe');
+  let lifePending = false;
+  const life = makeLife(), lifeMesh = [], lifeBounds = {};
+  // load the models in the background; each actor appears once its model is in
+  (async () => {
+    try {
+      const THREE = await import('three');
+      const { GLTFLoader } = await import('three/addons/loaders/GLTFLoader.js');
+      const loader = new GLTFLoader();
+      await Promise.all(Object.entries(MODELS).map(async ([name, spec]) => {
+        try {
+          const g = await loader.loadAsync(`assets/world/raw/${name}.glb`);
+          const m = normalizeShip(flattenThree(THREE, g.scene), { length: spec.len, draft: spec.draft, flip: spec.flip, yaw: spec.yaw });
+          const tv = m.tex ? { base: await uploadImage(m.tex.base, true), mr: m.tex.mr ? await uploadImage(m.tex.mr, false) : null, nrm: m.tex.nrm ? await uploadImage(m.tex.nrm, false) : null } : null;
+          const base = makeMesh(m, name, tv);
+          lifeBounds[name] = m.bounds;
+          life.actors.forEach((a, i) => { if (a.kind === name) lifeMesh[i] = makeInstance(base, name + i); });
+        } catch (e) { console.warn('model', name, e.message); }
+      }));
+    } catch (e) { console.warn('life models', e.message); }
+  })();
 
 
   // Water height under the camera (async readback, a few frames of latency) so the
@@ -491,9 +551,13 @@ async function main() {
   };
   let downPasses = [], upPasses = [], downBGs = [], upBGs = [], bgComp = null;
 
+  let renderScale = 1;                                  // dynamic resolution factor (see the frame loop)
+  const autoScale = !qs.has('w') && !qs.has('dpr') && qs.get('autores') !== '0';
   function resize() {
     const fw = Number(qs.get('w')) || 0, fh = Number(qs.get('h')) || 0;
-    const dpr = window.devicePixelRatio || 1;
+    // cap the render resolution: full devicePixelRatio on a phone or 4K screen costs 2-4x the pixels for little gain
+    const dprCap = Number(qs.get('dpr')) || (matchMedia('(pointer: coarse)').matches ? 1.25 : 1.5);
+    const dpr = Math.min(window.devicePixelRatio || 1, dprCap) * renderScale;
     const w = fw || Math.max(1, Math.round(canvas.clientWidth * dpr));
     const h = fh || Math.max(1, Math.round(canvas.clientHeight * dpr));
     if (w === W && h === H) return;
@@ -558,7 +622,7 @@ async function main() {
   // Uniform data
   // --------------------------------------------------------------------------------------
   const simF = new Float32Array(56);
-  const frameF = new Float32Array(108);
+  const frameF = new Float32Array(128);
   const atmoF = new Float32Array(4);
   const proj = new Float32Array(16), view = new Float32Array(16), viewProj = new Float32Array(16);
   const LOOP = 600.0;  // s, spectrum time loop (frequencies quantised to it)
@@ -589,10 +653,10 @@ async function main() {
   }
   if (qs.get('fov')) cam.fovY = Number(qs.get('fov')) * D2R;
   const keys = Object.create(null);
-  addEventListener('keydown', (e) => { keys[e.code] = true; if (e.code === 'KeyH') togglePanel(); });
+  addEventListener('keydown', (e) => { keys[e.code] = true; if (e.code === 'KeyH' && qs.get('dev') === '1') togglePanel(); });
   addEventListener('keyup', (e) => { keys[e.code] = false; });
   addEventListener('blur', () => { for (const k in keys) keys[k] = false; });
-  canvas.addEventListener('click', () => { if (document.pointerLockElement !== canvas) canvas.requestPointerLock(); });
+  canvas.addEventListener('click', () => { if (qs.get('free') === '1' && document.pointerLockElement !== canvas) canvas.requestPointerLock(); });
   let dragging = false;
   canvas.addEventListener('mousedown', (e) => { if (e.button === 2) dragging = true; });
   addEventListener('mouseup', () => { dragging = false; });
@@ -659,25 +723,95 @@ async function main() {
   }
   const freeCam = qs.get('free') === '1';
   const rigName = qs.get('rig');
-  const orbit = { az: 150, el: 6, dist: 70, fov: 46, ty: 8, idle: 0, tilt: 0 };
+  const orbit = { az: 150, el: 6, dist: 70, fov: 46, ty: 8, idle: 0, tilt: 0, mode: 'orbit', yawS: null, look: [0, -5], eye: [0.76, 0.57] };
+  // camera modes: orbit (drag around the ship), chase (behind, eases through turns), bridge (first person
+  // from the wheelhouse front, drag to look around), drone (high overhead)
+  const CAM_MODES = {
+    orbit: null,
+    chase: { az: 180, el: 9, dist: 120 },
+    drone: { az: 200, el: 72, dist: 420 },
+    bridge: {},
+  };
+  function setCamMode(m) {
+    if (!(m in CAM_MODES)) return;
+    orbit.mode = m; orbit.look = [0, -5]; orbit.idle = 0;
+    if (CAM_MODES[m] && m !== 'bridge') Object.assign(orbit, CAM_MODES[m]);
+    if (m === 'orbit') Object.assign(orbit, { az: 150, el: 7, dist: 95 });
+  }
   let odrag = false, olx = 0, oly = 0;
+  const ptrs = new Map();
+  let pinchD = 0;
   if (!freeCam) {
-    canvas.addEventListener('pointerdown', (e) => { odrag = true; olx = e.clientX; oly = e.clientY; canvas.setPointerCapture(e.pointerId); });
-    canvas.addEventListener('pointerup', () => { odrag = false; });
-    canvas.addEventListener('pointermove', (e) => {
-      if (!odrag) return;
-      orbit.az -= (e.clientX - olx) * 0.25; orbit.el = Math.max(1, Math.min(60, orbit.el + (e.clientY - oly) * 0.15));
-      olx = e.clientX; oly = e.clientY; orbit.idle = 0;
+    canvas.style.touchAction = 'none';                    // no browser pan / pull-to-refresh on the sea
+    const pinchDist = () => { const [a, b] = [...ptrs.values()]; return Math.hypot(a.x - b.x, a.y - b.y); };
+    canvas.addEventListener('pointerdown', (e) => {
+      ptrs.set(e.pointerId, { x: e.clientX, y: e.clientY }); canvas.setPointerCapture(e.pointerId);
+      odrag = ptrs.size === 1; olx = e.clientX; oly = e.clientY;
+      if (ptrs.size === 2) pinchD = pinchDist();
     });
-    canvas.addEventListener('wheel', (e) => { orbit.dist = Math.max(25, Math.min(400, orbit.dist * (e.deltaY > 0 ? 1.08 : 1 / 1.08))); orbit.idle = 0; }, { passive: true });
+    const lift = (e) => {
+      ptrs.delete(e.pointerId);
+      odrag = ptrs.size === 1;
+      if (odrag) { const p = [...ptrs.values()][0]; olx = p.x; oly = p.y; }
+    };
+    canvas.addEventListener('pointerup', lift);
+    canvas.addEventListener('pointercancel', lift);
+    canvas.addEventListener('pointermove', (e) => {
+      if (!ptrs.has(e.pointerId)) return;
+      ptrs.set(e.pointerId, { x: e.clientX, y: e.clientY });
+      orbit.idle = 0;
+      if (ptrs.size === 2) {                              // two fingers: pinch to zoom
+        const d = pinchDist();
+        if (pinchD > 0 && orbit.mode !== 'bridge') orbit.dist = Math.max(15, Math.min(1500, orbit.dist * pinchD / d));
+        pinchD = d; return;
+      }
+      if (!odrag) return;
+      const mx = e.clientX - olx, my = e.clientY - oly;
+      if (orbit.mode === 'bridge') {
+        orbit.look[0] = Math.max(-160, Math.min(160, orbit.look[0] - mx * 0.2));
+        orbit.look[1] = Math.max(-40, Math.min(35, orbit.look[1] - my * 0.15));
+      } else {
+        orbit.az -= mx * 0.25; orbit.el = Math.max(1, Math.min(85, orbit.el + my * 0.15));
+      }
+      olx = e.clientX; oly = e.clientY;
+    });
+    canvas.addEventListener('wheel', (e) => { if (orbit.mode !== 'bridge') orbit.dist = Math.max(15, Math.min(1500, orbit.dist * (e.deltaY > 0 ? 1.08 : 1 / 1.08))); orbit.idle = 0; }, { passive: true });
+    addEventListener('keydown', (e) => {
+      if (e.target.tagName === 'INPUT') return;
+      const m = { Digit1: 'orbit', Digit2: 'chase', Digit3: 'bridge', Digit4: 'drone' }[e.code];
+      if (m) setCamMode(m);
+      if (e.code === 'KeyC') { const ks = Object.keys(CAM_MODES); setCamMode(ks[(ks.indexOf(orbit.mode) + 1) % ks.length]); }
+    });
+  }
+  function updateBridgeCamera(dt) {
+    // eye just forward of the wheelhouse windows, riding every pitch, roll and heave of the hull
+    const b = ship.bounds, L = shipLen();
+    const lp = [b.max[0] * orbit.eye[0], b.min[1] + (b.max[1] - b.min[1]) * orbit.eye[1], 0];
+    const R = shipRot;
+    cam.x = R[0] * lp[0] + R[4] * lp[1] + R[8] * lp[2] + S.x;
+    cam.y = R[1] * lp[0] + R[5] * lp[1] + R[9] * lp[2] + S.heave;
+    cam.z = R[2] * lp[0] + R[6] * lp[1] + R[10] * lp[2] + S.z;
+    const a = shipAxes();
+    const yaw = a.y + orbit.look[0] * D2R;
+    cam.yaw = Math.atan2(Math.cos(yaw), Math.sin(yaw));
+    cam.pitch = S.pitch * Math.cos(orbit.look[0] * D2R) + orbit.look[1] * D2R - 0.05;
+    const asp = W / H, tf = Math.tan(60 * D2R * 0.5);
+    cam.fovY = asp < 1 ? 2 * Math.atan(tf / asp) : 60 * D2R;
+    void L; void dt;
   }
   function updateOrbitCamera(dt, t) {
     let o = orbit;
+    if (!rigName && orbit.mode === 'bridge') { updateBridgeCamera(dt); return; }
     if (rigName && RIGS[rigName]) o = RIGS[rigName](t);
-    else { orbit.idle += dt; if (!odrag && orbit.idle > 3) orbit.az += dt * 4; }
+    // slow auto-spin only when left alone for a while with the ship stopped
+    else { orbit.idle += dt; if (!odrag && orbit.mode === 'orbit' && orbit.idle > 20 && Math.abs(P.shipSpeed) < 0.5) orbit.az += dt * 3; }
     const a = shipAxes();
-    const ang = a.y + o.az * D2R, el = o.el * D2R;
-    const tx = S.x, ty = o.ty + S.heave * 0.6, tz = S.z;
+    // live cameras ease after the ship's heading, so a turn reads as the ship turning, not the world
+    if (orbit.yawS === null || rigName) orbit.yawS = a.y;
+    else orbit.yawS += Math.atan2(Math.sin(a.y - orbit.yawS), Math.cos(a.y - orbit.yawS)) * Math.min(1, dt / 1.4);
+    const ang = orbit.yawS + o.az * D2R, el = o.el * D2R;
+    const tg = o.target && o.target();                  // optional: look at something other than the ship
+    const tx = tg ? tg[0] : S.x, ty = tg ? tg[1] : o.ty + S.heave * 0.6, tz = tg ? tg[2] : S.z;
     let ex = tx + o.dist * Math.cos(el) * Math.cos(ang), ey = ty + o.dist * Math.sin(el), ez = tz - o.dist * Math.cos(el) * Math.sin(ang);
     ey = Math.max(ey, waterH + 2.0);
     const dx = tx - ex, dy = ty - ey, dz = tz - ez, dl = Math.hypot(dx, dy, dz);
@@ -694,20 +828,33 @@ async function main() {
     const L = [frameF[32], frameF[33], frameF[34]];
     const r = Math.max(shipLen(), ship.bounds.max[1] - ship.bounds.min[1]) * 0.6;
     mat4Light(lightVP, L, r);
-    const put = (m, rot, tx, ty, tz, isShip) => {
+    const put = (m, rot, tx, ty, tz, isShip, mode = 2, anim = null) => {
       const u = m.u;
       u.set(rot, 0); u[12] += tx; u[13] += ty; u[14] += tz;   // model = T * rot
       u.set(rot, 16);
       u.set(lightVP, 32);
-      u[48] = isShip ? 1 : 0; u[49] = isShip ? 0 : 1; u[50] = flash; u[51] = P.mist;
+      u[48] = isShip ? 1 : 0; u[49] = isShip ? 0 : mode; u[50] = flash; u[51] = P.mist;
       u[52] = flashPos[0] - cam.x; u[53] = flashPos[1] - cam.y; u[54] = flashPos[2] - cam.z; u[55] = 60;
       u[56] = m.hasTex ? 1 : 0; u[57] = isShip && P.recolor ? 1 : 0; u[58] = P.deckY; u[59] = P.bootH;
+      if (anim) u.set(anim, 60); else u.fill(0, 60, 64);
       device.queue.writeBuffer(m.ubo, 0, u);
     };
     put(ship, shipRot, S.x - cam.x, S.heave - cam.y, S.z - cam.z, true);
     const id = mat4Id(new Float32Array(16));
     for (const c of cliffs) put(c, id, -cam.x, -cam.y, -cam.z, false);
+    // sea life and traffic
+    lifeDraw.length = 0;
+    for (let i = 0; i < life.actors.length; i++) {
+      const a = life.actors[i], m = lifeMesh[i];
+      if (!m || !a.vis) continue;
+      const dx = a.x - cam.x, dz = a.z - cam.z, d = Math.hypot(dx, dz);
+      if (d > (a.kind === 'cargoship' ? 30000 : a.route ? 9000 : 1500)) continue;
+      mat4Rot(lifeRot, a.yaw, a.pitch, a.roll);
+      put(m, lifeRot, dx, a.y - cam.y, dz, false, 0, a.anim);
+      lifeDraw.push(m);
+    }
   }
+  const lifeRot = new Float32Array(16), lifeDraw = [];
 
   // --------------------------------------------------------------------------------------
   // Lightning
@@ -749,7 +896,7 @@ async function main() {
     const m = [(a[0] + b[0]) / 2 + (r() - 0.5) * l * rough, (a[1] + b[1]) / 2 + (r() - 0.5) * l * rough * 0.3, (a[2] + b[2]) / 2 + (r() - 0.5) * l * rough];
     zig(a, m, depth - 1, rough, r, out); zig(m, b, depth - 1, rough, r, out);
   }
-  let boltPaths = null, boltSeed = -1;
+  let boltPaths = null, boltSeed = -1, strikeAt = null;   // strikeAt: [x, z] for a strike out at sea, null = the mast
   function buildBolt(strike, seed) {
     const r = rng(seed * 7919 + 17);
     const top = [strike[0] + (r() - 0.5) * 260, strike[1] + 850, strike[2] + (r() - 0.5) * 260];
@@ -786,12 +933,14 @@ async function main() {
     // strike point: the top of the mast, moving with the ship
     const tp = shipTop();
     const R = shipRot;
-    const wx = R[0] * tp[0] + R[4] * tp[1] + R[8] * tp[2] + S.x;
-    const wy = R[1] * tp[0] + R[5] * tp[1] + R[9] * tp[2] + S.heave;
-    const wz = R[2] * tp[0] + R[6] * tp[1] + R[10] * tp[2] + S.z;
+    let wx = R[0] * tp[0] + R[4] * tp[1] + R[8] * tp[2] + S.x;
+    let wy = R[1] * tp[0] + R[5] * tp[1] + R[9] * tp[2] + S.heave;
+    let wz = R[2] * tp[0] + R[6] * tp[1] + R[10] * tp[2] + S.z;
+    if (strikeAt) { wx = strikeAt[0]; wy = 0; wz = strikeAt[1]; }
+    const sd = Math.hypot(wx - S.x, wz - S.z);              // distance from the ship
     out.pos = [wx, wy, wz]; out.on = true; out.env = env;
-    const endDrop = 2.5;
-    out.flash = env * P.flashGain; out.shipLight = env * 150;
+    const endDrop = strikeAt ? 0 : 2.5;
+    out.flash = env * P.flashGain / (1 + sd / 900); out.shipLight = env * 150 / (1 + (sd / 120) ** 2);
     boltF[0] = wx - cam.x; boltF[1] = wz - cam.z; boltF[2] = wy; boltF[3] = env;
     if (boltSeed !== Math.floor(P.strikeT * 10)) { boltSeed = Math.floor(P.strikeT * 10); boltPaths = buildBolt([0, -endDrop, 0], boltSeed + 3); }
     // ribbons, camera facing
@@ -959,6 +1108,12 @@ async function main() {
     f[96] = P.vol; f[97] = P.volBase; f[98] = P.volTop; f[99] = P.volExt;
     f[100] = P.volSteps; f[101] = P.volErode; f[102] = P.volAmb; f[103] = P.volSun;
     f[104] = boltF[0]; f[105] = boltF[1]; f[106] = boltF[2]; f[107] = boltF[3];
+    f[108] = wakeCx; f[109] = wakeCz; f[110] = WAKE_SIZE; f[111] = ship ? 1 : 0;
+    f[112] = P.wake; f[113] = P.wakeSlick; f[114] = P.wakeAer; f[115] = 1;
+    f[116] = P.storm || 0; f[117] = P.rain || 0; f[118] = P.visibility || 20000; f[119] = time;
+    const sa2 = shipAxes();
+    f[120] = S.x; f[121] = S.z; f[122] = sa2.fx; f[123] = sa2.fz;
+    f[124] = ship ? shipLen() * 0.5 : 0; f[125] = ship ? shipBeam() * 0.5 : 0; f[126] = S.heave; f[127] = 0;
     device.queue.writeBuffer(frameUBO, 0, f);
   }
 
@@ -1000,12 +1155,14 @@ async function main() {
     row.append(name, inp, val);
     panel.appendChild(row);
   }
-  if (qs.get('dev') !== '1') { document.getElementById('hud').style.display = 'none'; panel.classList.add('hidden'); }
+  if (qs.get('dev') === '1') document.getElementById('hud').style.display = 'block'; else panel.classList.add('hidden');
   if (qs.get('ui') === '0') { document.getElementById('hud').style.display = 'none'; panel.classList.add('hidden'); }
   if (qs.get('bar') === '1') { document.getElementById('bar').style.display = 'flex'; document.getElementById('mark').style.display = 'block'; }
   for (const k of Object.keys(P)) if (qs.has(k)) P[k] = Number(qs.get(k));
 
   const hudFps = document.getElementById('fps');
+  let loadingEl = document.getElementById('loading');
+  let goodRuns = 0;
 
   // --------------------------------------------------------------------------------------
   // Frame
@@ -1048,6 +1205,35 @@ async function main() {
       cp.setBindGroup(0, fm[m - 1]);
       cp.dispatchWorkgroups(Math.ceil(s / 8), Math.ceil(s / 8), 2);
     }
+    // ship wake (same ping-pong parity as the foam)
+    if (qs.get("nowave") !== "1") { cp.setPipeline(wakeWavePipe);
+    cp.setBindGroup(0, bgWakeWave);
+    cp.dispatchWorkgroups(WAKEH_RES / 8, WAKEH_RES / 8); }
+    cp.setPipeline(wakeTrailPipe);
+    cp.setBindGroup(0, bgWakeTrail[foamCur]);
+    cp.dispatchWorkgroups(TRAIL_RES / 8, TRAIL_RES / 8);
+  }
+
+  function writeWakeUniforms(dt) {
+    const a = shipAxes(), hl = shipLen() * 0.5, hb = shipBeam() * 0.5;
+    wakeSrc.update(rigTime, { x: S.x, z: S.z, fx: a.fx, fz: a.fz }, hl, P.shipSpeed);
+    device.queue.writeBuffer(wakeSrcBuf, 0, wakeSrc.buf, 0, Math.max(1, wakeSrc.count) * 4);
+    // window follows the ship, most of it behind the stern; snapped to the 2 m wave grid
+    const tsH = WAKE_SIZE / WAKEH_RES, tsT = WAKE_SIZE / TRAIL_RES;
+    const dir = P.shipSpeed < -0.2 ? -1 : 1;
+    const hx = Math.floor((S.x - a.fx * dir * WAKE_SIZE * 0.24) / tsH), hz = Math.floor((S.z - a.fz * dir * WAKE_SIZE * 0.24) / tsH);
+    const tx = Math.round(hx * tsH / tsT), tz = Math.round(hz * tsH / tsT);
+    if (!wakeSnapT) wakeSnapT = [tx + 100000, tz + 100000];
+    wakeCx = hx * tsH; wakeCz = hz * tsH;
+    wakeUF[0] = wakeCx; wakeUF[1] = wakeCz; wakeUF[2] = tsH; wakeUF[3] = tsT;
+    wakeUI[4] = hx; wakeUI[5] = hz; wakeUI[6] = wakeSrc.count; wakeUI[7] = 0;
+    wakeUI[8] = tx; wakeUI[9] = tz; wakeUI[10] = wakeSnapT[0]; wakeUI[11] = wakeSnapT[1];
+    wakeSnapT = [tx, tz];
+    wakeUF[12] = S.x; wakeUF[13] = S.z; wakeUF[14] = a.fx; wakeUF[15] = a.fz;
+    wakeUF[16] = hl; wakeUF[17] = hb; wakeUF[18] = P.shipSpeed; wakeUF[19] = rigTime;
+    wakeUF[20] = 600 * P.wakeWaves; wakeUF[21] = 4.0; wakeUF[22] = dt; wakeUF[23] = P.throttle || 0;
+    wakeUF[24] = P.wake; wakeUF[25] = P.wakeDecay; wakeUF[26] = P.wakeFreshDecay; wakeUF[27] = 0.55;
+    device.queue.writeBuffer(wakeUBO, 0, wakeUArr);
   }
 
   function writeFoamUniforms(dt) {
@@ -1069,7 +1255,7 @@ async function main() {
     foamUF[32] = Math.cos(P.windDir * D2R) * drift; foamUF[33] = Math.sin(P.windDir * D2R) * drift;
     const sa = shipAxes();
     foamUF[36] = S.x; foamUF[37] = S.z; foamUF[38] = sa.fx; foamUF[39] = sa.fz;
-    foamUF[40] = shipLen() * 0.5; foamUF[41] = shipBeam() * 0.5; foamUF[42] = P.shipSpeed; foamUF[43] = P.wake;
+    foamUF[40] = shipLen() * 0.5; foamUF[41] = shipBeam() * 0.5; foamUF[42] = P.shipSpeed; foamUF[43] = 0;   // ship foam now comes from the wake trail
     device.queue.writeBuffer(foamUBO, 0, foamUArr);
   }
 
@@ -1077,6 +1263,7 @@ async function main() {
   function frame(now) {
     if (shooting || capturing) return;  // paused while a screenshot is read back / capture drives frames
     requestAnimationFrame(frame);
+    if (loadingEl && fpsN > 3) { const el = loadingEl; el.classList.add('gone'); setTimeout(() => el.remove(), 900); loadingEl = null; }
     resize();
     let dt = Math.min(0.1, (now - last) / 1000);
     last = now;
@@ -1086,6 +1273,11 @@ async function main() {
       hudFps.textContent = `${fps.toFixed(0)} fps  ${(1000 / fps).toFixed(2)} ms` +
         (hasTS ? `  |  GPU ${gpuMs.toFixed(2)} ms` : '') + `  |  ${nodeCount} nodes  ${W}x${H}`;
       fpsAcc = 0; fpsN = 0; fpsT = 0;
+      // dynamic resolution: drop pixels quickly when frames run long, win them back slowly
+      if (autoScale && frameIndex > 120) {
+        if (fps < 50 && renderScale > 0.55) { renderScale = Math.max(0.55, Math.round((renderScale - 0.1) * 20) / 20); goodRuns = 0; }
+        else if (fps > 58.5 && renderScale < 1 && ++goodRuns >= 6) { renderScale = Math.min(1, renderScale + 0.05); goodRuns = 0; }
+      }
     }
     if (fixedDt) dt = fixedDt;
     renderStep(dt);
@@ -1097,6 +1289,7 @@ async function main() {
     rigTime += dt;
     if (window.SIMHOOK) window.SIMHOOK(rigTime, dt);
     updateShip(dt);
+    device.queue.writeBuffer(lifePtsUBO, 0, life.update(rigTime, dt, { x: S.x, z: S.z, heading: P.shipHeading * D2R, speed: P.shipSpeed }, lifeBounds));
     if (freeCam) updateCamera(dt); else updateOrbitCamera(dt, rigTime);
     simTime += dt;
     if (simTime > LOOP) simTime -= LOOP;
@@ -1107,6 +1300,7 @@ async function main() {
     simF[52] = simTime; simF[53] = dt;
     device.queue.writeBuffer(simUBO, 0, simF);
     writeFoamUniforms(dt);
+    writeWakeUniforms(dt);
     writeShipPoints();
     const fl = lightning(rigTime);
     device.queue.writeBuffer(frameUBO, 104 * 4, boltF);
@@ -1140,6 +1334,9 @@ async function main() {
     cp.setPipeline(shipProbePipe);
     cp.setBindGroup(0, bgShipProbe);
     cp.dispatchWorkgroups(1);
+    cp.setPipeline(lifeProbePipe);
+    cp.setBindGroup(0, bgLifeProbe);
+    cp.dispatchWorkgroups(1);
     cp.setPipeline(skyViewPipe);
     cp.setBindGroup(0, bgSkyView);
     cp.dispatchWorkgroups(Math.ceil(SKY_W / 8), Math.ceil(SKY_H / 8));
@@ -1170,7 +1367,7 @@ async function main() {
     }
     const rp = enc.beginRenderPass(mainPass);
     rp.setPipeline(meshPipe);
-    for (const m of [ship, ...cliffs]) {
+    for (const m of [ship, ...cliffs, ...lifeDraw]) {
       rp.setBindGroup(0, m.bgm);
       rp.setVertexBuffer(0, m.vb);
       rp.setIndexBuffer(m.ib, 'uint32');
@@ -1205,8 +1402,8 @@ async function main() {
     }
 
     compData[0] = P.exposure; compData[1] = P.bloom; compData[2] = frameIndex % 64; compData[3] = P.vignette;
-    compData[4] = P.sat; compData[5] = P.contrast; compData[6] = P.warmth; compData[7] = 0;
-    compData[8] = P.grain; compData[9] = fl.flash; compData[10] = P.lift; compData[11] = 0;
+    compData[4] = P.sat; compData[5] = P.contrast; compData[6] = P.warmth; compData[7] = P.rain || 0;
+    compData[8] = P.grain; compData[9] = fl.flash; compData[10] = P.lift; compData[11] = rigTime % 1000;
     device.queue.writeBuffer(compUBO, 0, compData);
     const swapTex = ctx.getCurrentTexture();
     compPass.colorAttachments[0].view = swapTex.createView();
@@ -1223,6 +1420,8 @@ async function main() {
     }
     let doShip = false;
     if (!S.pending) { enc.copyBufferToBuffer(shipProbeOut, 0, shipProbeRead, 0, 64); doShip = true; }
+    let doLife = false;
+    if (!lifePending) { enc.copyBufferToBuffer(lifeProbeOut, 0, lifeProbeRead, 0, PROBE_N * 4); doLife = true; }
     let doTs = false;
     if (hasTS && !tsPending && (frameIndex & 7) === 0) {
       enc.resolveQuerySet(tsQuery, 0, 2, tsResolve, 0);
@@ -1237,6 +1436,13 @@ async function main() {
       enc.copyTextureToBuffer({ texture: swapTex }, { buffer: readBuf, bytesPerRow: bpr }, [W, H]);
       saveShot(readBuf, bpr);
     }
+    let photoBuf = null;
+    if (photoReq) {
+      photoReq = false;
+      const bpr = Math.ceil(W * 4 / 256) * 256;
+      photoBuf = device.createBuffer({ size: bpr * H, usage: GU.MAP_READ | GU.COPY_DST });
+      enc.copyTextureToBuffer({ texture: swapTex }, { buffer: photoBuf, bytesPerRow: bpr }, [W, H]);
+    }
     submitList[0] = enc.finish();
     device.queue.submit(submitList);
     const waits = [];
@@ -1248,8 +1454,16 @@ async function main() {
         shipProbeRead.unmap(); S.pending = false;
       }, () => { S.pending = false; }));
     }
+    if (doLife) {
+      lifePending = true;
+      waits.push(lifeProbeRead.mapAsync(GPUMapMode.READ).then(() => {
+        life.setHeights(new Float32Array(lifeProbeRead.getMappedRange(0, PROBE_N * 4)));
+        lifeProbeRead.unmap(); lifePending = false;
+      }, () => { lifePending = false; }));
+    }
     if (doTs) { tsPending = true; tsRead.mapAsync(GPUMapMode.READ).then(onTsMapped, onTsFail); }
     if (readBuf) saveShot(readBuf, Math.ceil(W * 4 / 256) * 256, true);
+    if (photoBuf) downloadPhoto(photoBuf, Math.ceil(W * 4 / 256) * 256);
     return Promise.all(waits);
   }
 
@@ -1274,18 +1488,39 @@ async function main() {
     state() { return { ship: { ...S, h: null }, cam: { ...cam }, waterH }; },
   };
   const SPEC_KEYS = new Set(['windSpeed', 'windDir', 'fetchKm', 'swellHs', 'swellLength', 'swellDir', 'swellSpread', 'choppy']);
-  window.SIM = {
+  window.SIM = { wakeSrc: () => wakeSrc,
     P, orbit,
     set(k, v) { if (P[k] === v) return; P[k] = v; if (SPEC_KEYS.has(k)) needSpectrum = true; if (k === 'haze') needLUT = true; envFull = 2; },
-    strike(delay = 0.03) { P.strikeT = rigTime + delay; },
+    strike(delay = 0.03, at = null) { P.strikeT = rigTime + delay; strikeAt = at; },
     time: () => rigTime,
     ship: () => S,
+    landH: landHeight,
+    setCam: (m) => setCamMode(m),
+    photo: () => { photoReq = true; },
+    camMode: () => orbit.mode,
+    life: () => life,
     fps: () => liveFps,
     capturing: () => capturing,
   };
   import('./sim-ui.js').then((m) => { m.initSimUI(window.SIM, qs); window.READY = true; })
     .catch((e) => { log('sim-ui failed: ' + (e && e.stack || e)); window.READY = true; });
 
+  // photo mode: save the current frame as a PNG download
+  let photoReq = false;
+  async function downloadPhoto(buf, bpr) {
+    await buf.mapAsync(GPUMapMode.READ);
+    const src = new Uint8Array(buf.getMappedRange()), img = new ImageData(W, H), bgra = swapFormat === 'bgra8unorm';
+    for (let y = 0; y < H; y++) for (let x = 0; x < W; x++) {
+      const s = y * bpr + x * 4, d = (y * W + x) * 4;
+      img.data[d] = src[s + (bgra ? 2 : 0)]; img.data[d + 1] = src[s + 1]; img.data[d + 2] = src[s + (bgra ? 0 : 2)]; img.data[d + 3] = 255;
+    }
+    buf.unmap(); buf.destroy();
+    const oc = new OffscreenCanvas(W, H);
+    oc.getContext('2d').putImageData(img, 0, 0);
+    const url = URL.createObjectURL(await oc.convertToBlob({ type: 'image/png' }));
+    const a = document.createElement('a'); a.href = url; a.download = `storm-passage-${Date.now()}.png`; a.click();
+    setTimeout(() => URL.revokeObjectURL(url), 5000);
+  }
   async function saveShot(buf, bpr, go) {
     if (!go) return;
     await buf.mapAsync(GPUMapMode.READ);
