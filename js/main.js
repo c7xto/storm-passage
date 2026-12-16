@@ -671,7 +671,8 @@ async function main() {
   const simF = new Float32Array(56);
   const frameF = new Float32Array(144);
   // night: the sun hands over to the moon as the light once it is well below the horizon
-  const nightK = () => { const u = Math.min(1, Math.max(0, (-1 - P.sunElev) / 6)); return u * u * (3 - 2 * u); };
+  const nightK = () => { const u = Math.min(1, Math.max(0, (0.5 - P.sunElev) / 5.5));   // eyes adapt through twilight
+    return u * u * (3 - 2 * u); };
   const atmoF = new Float32Array(4);
   const proj = new Float32Array(16), view = new Float32Array(16), viewProj = new Float32Array(16);
   const LOOP = 600.0;  // s, spectrum time loop (frequencies quantised to it)
@@ -852,7 +853,7 @@ async function main() {
   function updateOrbitCamera(dt, t) {
     let o = orbit;
     if (!rigName && orbit.mode === 'bridge') { updateBridgeCamera(dt); return; }
-    if (rigName && RIGS[rigName]) o = RIGS[rigName](t);
+    if (rigName && RIGS[rigName]) { o = RIGS[rigName](t); if (o.bridge) { orbit.look = o.bridge; updateBridgeCamera(dt); return; } }
     // slow auto-spin only when left alone for a while with the ship stopped
     else { orbit.idle += dt; if (!odrag && orbit.mode === 'orbit' && orbit.idle > 20 && Math.abs(P.shipSpeed) < 0.5) orbit.az += dt * 3; }
     const a = shipAxes();
@@ -1583,6 +1584,7 @@ async function main() {
     // pre-roll the simulation (foam, buoyancy) without moving the rig clock
     async warm(seconds, fps) {
       capturing = true; resize();
+      if (loadingEl) { loadingEl.remove(); loadingEl = null; }
       const dt = 1 / fps, n = Math.round(seconds * fps), t0 = rigTime;
       for (let i = 0; i < n; i++) { await renderStep(dt); rigTime = t0; }
       await device.queue.onSubmittedWorkDone();

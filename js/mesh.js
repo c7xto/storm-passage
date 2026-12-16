@@ -229,7 +229,7 @@ fn hue(c: vec3f) -> vec2f {   // (hue 0..1, saturation)
   let NdV = max(dot(N, V), 1e-3);
   var sh = 1.0;
   if (M.p.x > 0.5) { sh = shadowAt(in.ls, NdL); }
-  let sunE = sunIlluminance() * select(sunVis[0], cloudShadow(in.rel + F.camPos.xyz), F.vcl.x > 0.5) * sh;
+  let sunE = smoothstep(-0.012, 0.006, F.sunDir.y) * sunIlluminance() * select(sunVis[0], cloudShadow(in.rel + F.camPos.xyz), F.vcl.x > 0.5) * sh;
   let F0 = mix(vec3f(0.04), albedo, metal);
   let H = normalize(V + L);
   let NdH = max(dot(N, H), 0.0);
@@ -374,7 +374,7 @@ const TREE_FAR: f32 = 3200.0;
   let N = normalize(in.right * n.x + vec3f(0.0, 1.0, 0.0) * n.y + toCam * n.z);
   let L = F.sunDir.xyz;
   let albedo = mix(leaf, vec3f(0.06, 0.05, 0.04), trunk);
-  let sunE = sunIlluminance() * select(sunVis[0], cloudShadow(in.rel + F.camPos.xyz), F.vcl.x > 0.5);
+  let sunE = smoothstep(-0.012, 0.006, F.sunDir.y) * sunIlluminance() * select(sunVis[0], cloudShadow(in.rel + F.camPos.xyz), F.vcl.x > 0.5);
   let wrap = max(dot(N, L) * 0.7 + 0.3, 0.0);
   let trans = pow(max(dot(L, -V), 0.0), 4.0) * 0.45 * (1.0 - trunk);
   let irr = textureSampleLevel(envCube, sampC, N, ENV_MAXMIP).rgb;
@@ -451,7 +451,7 @@ fn lightCol(i: f32) -> vec3f {
   let dist = length(in.rel);
   let V = -in.rel / dist;
   let L = F.sunDir.xyz;
-  let sunE = sunIlluminance() * sunVis[0];
+  let sunE = smoothstep(-0.012, 0.006, F.sunDir.y) * sunIlluminance() * sunVis[0];
   // droplets scatter strongly forwards: bright when looking towards the sun
   let fwd = 0.25 + 1.6 * pow(max(dot(L, -V), 0.0), 6.0);
   let amb = textureSampleLevel(envCube, sampC, vec3f(0.0, 1.0, 0.0), ENV_MAXMIP).rgb;

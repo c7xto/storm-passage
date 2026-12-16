@@ -325,7 +325,7 @@ fn shipShade(xz: vec2f) -> vec2f {
   let J = (1.0 + jxx) * (1.0 + jzz) - jxz * jxz;
 
   let shp = shipShade(xz);
-  let sunE = sunIlluminance() * select(sunVis[0], cloudShadow(vec3f(xz.x, 0.0, xz.y)), F.vcl.x > 0.5) * shp.x;
+  let sunE = sunIlluminance() * select(sunVis[0], cloudShadow(vec3f(xz.x, 0.0, xz.y)), F.vcl.x > 0.5) * shp.x * smoothstep(-0.012, 0.006, F.sunDir.y);
   let skyUp = textureSampleLevel(envCube, sampC, vec3f(0.0, 1.0, 0.0), ENV_MAXMIP).rgb;
   // average radiance of the whole upper hemisphere (incl. the bright horizon band)
   let skyHemi = skyUp * 0.4 + 0.15 * (

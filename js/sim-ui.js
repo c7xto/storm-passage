@@ -1,6 +1,8 @@
 // Simulator UI: stats card, control dock (presets, sliders, strike), live sound,
 // auto lightning in storms, and the scripted "driven live" reel (?script=reel).
 
+import { FILM } from './rigs.js';
+
 // Base look (the approved reel grade). Query params still override any of these.
 const BASE = {
   windSpeed: 13, choppy: 1.4, sunElev: 35, veil: 0, foam: 0.4, swellHs: 2, turbidity: 0.035,
@@ -140,6 +142,7 @@ const CSS = `
   html.photo .sim { display: none !important; }
   #photobar { position: fixed; left: 50%; bottom: 1.4rem; transform: translateX(-50%); display: none; gap: 0.6rem; z-index: 7; }
   html.photo #photobar { display: flex; }
+  html.filmui #stats { display: none; }
   #photobar .btn { padding: 0 1.1rem; color: #fff; background: rgba(12,18,26,0.55); backdrop-filter: blur(8px); }
   #credits { left: 1.4rem; bottom: 1.1rem; font-size: 0.66rem; opacity: 0.55; cursor: pointer; padding: 0.2rem 0.5rem; }
   #credits .list { display: none; max-width: 26rem; margin-top: 0.4rem; line-height: 1.45; }
@@ -156,6 +159,10 @@ export function initSimUI(SIM, qs) {
   const reel = qs.get('reel') === '1';
   const scripted = qs.get('script') === 'reel';
   if (reel) document.documentElement.classList.add('reel');
+  const film = qs.get('film') ? FILM[qs.get('film')] : null;
+  let filmTap = null;
+  if (film && !film.ui) document.documentElement.classList.add('photo');
+  if (film && film.ui) document.documentElement.classList.add('filmui');
   for (const k in BASE) if (!qs.has(k)) P[k] = BASE[k];
   if (!qs.has('volSteps') && reel) P.volSteps = 96;
   for (const el of ['bar', 'mark']) { const e = document.getElementById(el); if (e) e.remove(); }
@@ -519,10 +526,39 @@ export function initSimUI(SIM, qs) {
       for (const k in tween.to) setCtl(k, tween.from[k] + (tween.to[k] - tween.from[k]) * u);
       if (u >= 1) tween = null;
     }
-    if (!scripted) { autoLightning(t); weather(t, dt); }
+    if (film) {
+      if (filmTap) filmTap(t);
+      for (const e of film.ev || []) if (!e.done && t >= e[0]) { e.done = true; e[1]({ tween: tweenTo, set: setCtl, strike: SIM.strike, ship: SIM.ship, P }); }
+    } else if (!scripted) { autoLightning(t); weather(t, dt); }
     if (scripted || t - lastStats > 0.12 || t < lastStats) { updateStats(); lastStats = t; }
     updateSound();
   };
+  if (film) {
+    // start the shot already under way in its weather
+    for (const k in film.wx) setCtl(k, film.wx[k]);
+    setCtl('throttle', film.throttle); helm.thr = film.throttle; helm.v = film.throttle * VMAX;
+    if (film.heading != null) helm.heading = film.heading;
+    if (film.tap) {
+      // a cursor glides to the chip, taps it (the chip's own click handler runs), then drifts off
+      const cur = html('<div id="cursor" style="display:block"><svg viewBox="0 0 24 24"><path d="M3 2 L3 19 L7.6 14.8 L10.6 21.4 L13.4 20.2 L10.5 13.7 L16.8 13.7 Z" fill="#fff" stroke="#111" stroke-width="1.4" stroke-linejoin="round"/></svg></div>');
+      const rip = html('<div id="ripple"></div>');
+      document.body.append(cur, rip);
+      const chip = chipEls[film.tap.chip], T = film.tap.t;
+      let tapped = false;
+      filmTap = (t) => {
+        const r = chip.getBoundingClientRect(), cx = r.left + r.width * 0.55, cy = r.top + r.height * 0.6;
+        const x0 = innerWidth * 0.7, y0 = innerHeight * 0.48, x1 = innerWidth * 0.78, y1 = innerHeight * 0.52;
+        const u1 = ease(Math.min(1, Math.max(0, t / (T - 0.1)))), u2 = ease(Math.min(1, Math.max(0, (t - T - 0.5) / 1.2)));
+        const x = x0 + (cx - x0) * u1 + (x1 - cx) * u2, y = y0 + (cy - y0) * u1 + (y1 - cy) * u2;
+        cur.style.transform = `translate(${x - 2}px, ${y - 2}px)`;
+        cur.classList.toggle('down', t >= T && t < T + 0.15);
+        if (!tapped && t >= T) { tapped = true; chip.click(); }
+        const k = (t - T) / 0.45;
+        if (k >= 0 && k < 1) { rip.style.left = `${cx}px`; rip.style.top = `${cy}px`; rip.style.opacity = String(0.7 * (1 - k)); rip.style.transform = `scale(${0.4 + 0.9 * k})`; }
+        else rip.style.opacity = '0';
+      };
+    }
+  }
   updateStats();
 }
 
