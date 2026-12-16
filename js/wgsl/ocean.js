@@ -1,6 +1,6 @@
 // Ocean surface + sky background rendering.
 import { FRAME_WGSL, ATMO_CORE_WGSL, ENV_MIPS, ENV_SIZE, N, CASCADES } from './common.js';
-import { SKY_RENDER_FUNCS, SKY_CLOUD_FUNCS } from './sky.js';
+import { SKY_RENDER_FUNCS, SKY_CLOUD_FUNCS, SKY_NIGHT_WGSL } from './sky.js';
 import { LAND_SIZE } from '../world.js';
 
 const RENDER_BINDINGS = /* wgsl */ `
@@ -12,7 +12,7 @@ const RENDER_BINDINGS = /* wgsl */ `
 
 // Full-resolution sky + clouds. Cloud silhouettes are anti-aliased analytically: the
 // screen-space derivative of each layer's edge function sets the width of its opacity edge.
-export const SKY_BG = FRAME_WGSL + ATMO_CORE_WGSL + RENDER_BINDINGS + SKY_RENDER_FUNCS + SKY_CLOUD_FUNCS + /* wgsl */ `
+export const SKY_BG = FRAME_WGSL + ATMO_CORE_WGSL + RENDER_BINDINGS + SKY_RENDER_FUNCS + SKY_CLOUD_FUNCS + SKY_NIGHT_WGSL + /* wgsl */ `
 
 // ---- volumetric cumulus (ray-marched slab, km units) ----------------------
 fn h3(i: vec3i) -> f32 {
@@ -110,21 +110,6 @@ struct VO { @builtin(position) pos: vec4f, @location(0) ndc: vec2f };
   o.ndc = p;
   return o;
 }
-// night sky: a few thousand stars of varied brightness and colour, twinkling near the horizon
-fn starH(c: vec2f) -> f32 { return fract(sin(dot(c, vec2f(127.1, 311.7))) * 43758.5453); }
-fn stars(d: vec3f) -> vec3f {
-  if (F.night.x < 0.01 || d.y < 0.0) { return vec3f(0.0); }
-  let uv = vec2f(atan2(d.z, d.x) / 6.2831853 + 0.5, asin(clamp(d.y, -1.0, 1.0)) / 3.14159265 + 0.5) * vec2f(1600.0, 800.0);
-  let c = floor(uv);
-  let h = starH(c);
-  if (h < 0.982) { return vec3f(0.0); }
-  let off = vec2f(starH(c + 17.0), starH(c + 31.0)) - 0.5;
-  let r = length(fract(uv) - 0.5 - off * 0.6);
-  let mag = pow(fract(h * 97.3), 8.0) * 6.0 + 0.15;
-  let tw = 1.0 + 0.5 * sin(F.camPos.w * (3.0 + 9.0 * fract(h * 53.0)) + h * 80.0) * (1.0 - smoothstep(0.0, 0.3, d.y));
-  let col = mix(vec3f(0.75, 0.82, 1.0), vec3f(1.0, 0.88, 0.7), fract(h * 13.7));
-  return col * mag * tw * smoothstep(0.32, 0.05, r) * smoothstep(0.0, 0.12, d.y) * F.night.x * 0.06;
-}
 @fragment fn fs(in: VO) -> @location(0) vec4f {
   let dir = normalize(F.camFwd.xyz + in.ndc.x * F.camRight.xyz + in.ndc.y * F.camUp.xyz);
   let pixAng = 2.0 * length(F.camUp.xyz) * F.screen.w;
@@ -137,14 +122,44 @@ fn stars(d: vec3f) -> vec3f {
   let hh = hitLayer(d2, 4.5);
   let eh = highEdge(hh.q, hh.t * pixAng / hh.mu, 6);
   let aa = vec2f(fwidth(el), fwidth(eh));
-  var sunT = 1.0;
+  // clouds: in-scattered light S, transmittance of the background Tb and of the sun/moon disc Td
+  var S: vec3f; var Tb: f32; var Td: f32;
   if (F.vcl.x > 0.5) {
     let v = volClouds(d2, in.pos.xy);
-    let L = skyAtmo(d2) * v.a + v.rgb + (sunDisk(dir) + stars(dir)) * v.a;
-    return vec4f(L, 1.0);
+    S = v.rgb; Tb = v.a; Td = v.a;
+  } else {
+    var sunT = 1.0;
+    let cl = cloudLayers(d2, pixAng, aa, &sunT);
+    S = cl.rgb; Tb = 1.0 - cl.a; Td = sunT;
   }
-  let cl = cloudLayers(d2, pixAng, aa, &sunT);
-  let L = skyAtmo(d2) * (1.0 - cl.a) + cl.rgb + sunDisk(dir) * sunT + stars(dir) * (1.0 - cl.a);
+  let cov = 1.0 - Tb;
+  // storm deck: mottled, uneven base (darker rolls, lighter thin patches)
+  let tb = max(F.vcl.y - F.atmo.y, 0.1) / d2.y;
+  let qb = d2.xz * tb + F.camPos.xz * 0.001 + vec2f(F.cloudP.w * 0.004, F.cloudP.w * 0.0012);
+  let mott = clamp(0.5 + fbm2(qb * 0.9, 4) * 1.5, 0.0, 1.0);
+  let mk = SX.storm.z * cov * exp(-tb / 30.0);
+  S *= mix(1.0, 0.5 + 1.0 * mott, mk);
+  let moonMode = SX.galX.w > 0.5;
+  let disc = select(sunDisk(dir), moonDisk(dir, pixAng), moonMode);
+  var nightL = vec3f(0.0);
+  if (F.night.x > 0.01 && dir.y > -0.02) {
+    let air = 1.0 - smoothstep(0.0, 0.4, dir.y);
+    nightL = (starField(dir, pixAng) + milkyWay(dir) * sampleTrans(camR(), max(dir.y, 0.0)) * smoothstep(-0.01, 0.08, dir.y)
+             + vec3f(0.62, 0.8, 0.66) * SX.galZ.w * (0.6 + 1.4 * air)) * F.night.x;
+  }
+  var L = skyAtmo(d2) * Tb + S + nightL * Tb + disc * Td;
+  if (moonMode) { L += moonGlow(dir, cov * (1.0 - cov) * 4.0); }
+  // rain shafts under the deck towards the horizon
+  let up = skyAtmo(vec3f(0.0, 1.0, 0.0));
+  let hor = skyAtmo(normalize(vec3f(d2.x, 0.02, d2.z)));
+  let rs = rainShafts(dir);
+  L = mix(L, mix(hor, up * 0.6, 0.4) * 0.8, rs * 0.75);
+  // scud racing under the deck
+  let sc = scud(d2);
+  L = mix(L, (up * 0.32 + hor * 0.10) * (0.8 + 0.4 * mott), sc);
+  // lightning inside the clouds: lights the deck from within (brighter through thinner parts), the rain and the scud
+  let G = flashGlow(dir);
+  L += vec3f(0.78, 0.82, 1.0) * G * (cov * (0.3 + 1.2 * mott) * (1.0 - 0.5 * sc) + rs * 0.6 + 0.04);
   return vec4f(L, 1.0);
 }
 `;
@@ -236,6 +251,29 @@ fn lambdaSmith(w: vec3f, cov: vec3f) -> f32 {
   return (1.0 - 1.259 * a + 0.396 * a * a) / (3.535 * a + 2.181 * a * a);
 }
 
+// [swarm:ocean] rain on the sea: each drop opens a capillary ring that runs out and dies in
+// ~0.6 s, with a crown splash at the moment of impact. Two jittered drop grids near the camera.
+// Returns slope (xy) and splash whiteness (z).
+fn rainRings(xz: vec2f, t: f32) -> vec3f {
+  var o = vec3f(0.0);
+  for (var l = 0u; l < 2u; l++) {
+    let cs = select(0.5, 0.33, l == 1u);
+    let p = xz / cs + vec2f(f32(l) * 0.37, f32(l) * 0.71);
+    let ip = vec2i(floor(p));
+    var h = (u32(ip.x) * 1664525u) ^ (u32(ip.y) * 2246822519u) ^ (l * 3266489917u);
+    h = (h ^ (h >> 15u)) * 2654435761u; h = h ^ (h >> 13u);
+    let ph = f32(h & 1023u) / 1024.0;
+    let q = fract(p) - 0.5 - (vec2f(f32((h >> 10u) & 255u), f32((h >> 18u) & 255u)) / 255.0 - 0.5) * 0.3;
+    let age = fract(t * (1.5 + 0.4 * f32(l)) + ph);
+    let d = length(q);
+    let x = (d - age * 0.4) / 0.05;
+    let a = (1.0 - age) * (1.0 - age) * 0.004;              // ring height (m)
+    o += vec3f(q / max(d, 1e-4) * (-2.0 * x * exp(-x * x)) * a / (0.05 * cs), 0.0);
+    o.z = max(o.z, (1.0 - smoothstep(0.0, 0.1, age)) * (1.0 - smoothstep(0.03, 0.09, d)));
+  }
+  return o;
+}
+
 fn foamPattern(xz: vec2f, t: f32) -> f32 {
   let a = textureSample(foamTex, sampR, xz * 0.23 + vec2f(0.013, 0.0) * t).r;
   let b = textureSample(foamTex, sampR, xz * 0.71 + vec2f(0.37, 0.71)).g;
@@ -310,6 +348,18 @@ fn shipShade(xz: vec2f) -> vec4f {
   // unresolved roughness; grows with distance to reach Cox-Munk-like totals in the far sheen
   let unres = (F.waterCol.w + 0.0035 * smoothstep(30.0, 500.0, dist)) * (1.0 - 0.6 * slick);
   s += wv.yz * F.wake2.w;
+  // [swarm:ocean] rain: rings near the camera; further out they blur into a fine matte roughness
+  var rainSplash = 0.0;
+  if (F.storm.y > 0.01) {
+    let rk = F.storm.y * (1.0 - smoothstep(20.0, 70.0, dist));
+    if (rk > 0.0) {
+      let rr = rainRings(xz, F.storm.w);
+      s += rr.xy * rk;
+      rainSplash = rr.z * rk;
+    }
+    cov.x += F.storm.y * 0.0025;
+    cov.y += F.storm.y * 0.0025;
+  }
   cov.x += unres;
   cov.y += unres;
   let jx = max(1.0 + jxx, 0.15);
@@ -378,6 +428,10 @@ fn shipShade(xz: vec2f) -> vec4f {
   let thin = pow(clamp(0.5 - 0.5 * dot(Ld, nrm), 0.0, 1.0), 3.0);
   let k1 = F.sssCol.w * crest * crest * pow(toSun, 4.0) * thin * exp(-dist / 600.0);
   body += F.sssCol.rgb * sunE * k1;
+  // [swarm:ocean] thin crest faces turned to the viewer also pass the diffuse light of the bright sky
+  // behind them: a turquoise glow in sun, grey-green under storm cloud
+  let faceV = dot(nrm.xz, normalize(V.xz + vec2f(1e-5, 0.0)));
+  body += F.sssCol.rgb * skyHemi * (crest * crest * smoothstep(0.04, 0.35, faceV) * 1.6 * exp(-dist / 500.0));
 
   // ---- foam ----
   // persistent foam from the world-space clipmaps (near: fine, far: coarse), plus
@@ -416,32 +470,60 @@ fn shipShade(xz: vec2f) -> vec4f {
     let brk = smoothstep(0.5, 0.78, st * 0.8 + rag * 0.35 + 0.15 * fk - 0.3 * shp.y / wid);
     cover = max(cover, near * brk * mix(0.45, 0.95, fk) * (0.45 + 0.55 * min(spd / 4.0, 1.0)));
   }
-  // rain hitting the sea: tiny short-lived splash specks
-  if (F.storm.y > 0.01) {
-    let rs = textureSample(foamTex, sampR, xz * 0.7 + vec2f(F.storm.w * 0.37, F.storm.w * -0.29)).r;
-    cover = max(cover, smoothstep(0.9, 0.99, rs) * F.storm.y * 0.6);
-  }
-  // aged foam breaks into wind-aligned streaks; fresh crest foam stays dense
+  // [swarm:ocean] whitecaps start as dense bubbly white water, then age into thinning lace that the
+  // wind drags out into long streaks (Beaufort 8: streaks along the wind; 10+: the sea turns white)
   let wd = F.windP[0].xy;
-  let ws = vec2f(dot(xz, wd), dot(xz, vec2f(-wd.y, wd.x)));
-  let streak = textureSample(foamTex, sampR, ws * vec2f(0.035, 0.11)).a;
-  let freshK = clamp(fwl.g * 2.0 + fresh, 0.0, 1.0);
-  cover *= mix(smoothstep(0.25, 0.75, streak) * 1.5, 1.0, freshK);
+  let U10 = F.windP[0].z;
+  let ws = vec2f(dot(xz, wd), dot(xz, vec2f(-wd.y, wd.x)));          // along-wind, cross-wind (m)
+  let freshK = clamp(fwl.g * 1.6 + fresh * 0.8, 0.0, 1.0);
+  // two lace layers at unrelated scales and orientations, so the texture never tiles visibly
+  let r1 = vec2f(xz.x * 0.8 - xz.y * 0.6, xz.x * 0.6 + xz.y * 0.8);
+  let laceA = textureSample(foamTex, sampR, r1 * 0.19 + vec2f(0.013, 0.0) * F.camPos.w).r;
+  let laceB = textureSample(foamTex, sampR, ws * vec2f(0.27, 0.53) + vec2f(0.37, 0.71)).g;
+  let lace = laceA * 0.62 + laceB * 0.38;
+  // long thin wind streaks (two octaves, ~40 m and ~15 m long, about a metre apart)
+  let stA = textureSample(foamTex, sampR, ws * vec2f(0.005, 0.021)).a;
+  let stB = textureSample(foamTex, sampR, ws * vec2f(0.014, 0.06) + vec2f(0.5, 0.2)).a;
+  // streak fields: long patches downwind of groups of breakers, open water between them
+  let fieldN = textureSample(foamTex, sampR, ws * vec2f(0.0025, 0.009) + vec2f(0.21, 0.83)).b;
+  let streakN = stA * 0.6 + stB * 0.4;
+  let windK = smoothstep(14.0, 24.0, U10);
+  let lanes = smoothstep(0.5, 0.78, streakN);
+  // aged foam: sparse lacy patches in moderate wind, stretched into lanes in a gale
+  cover *= mix(mix(smoothstep(0.3, 0.75, streakN) * 1.3, 0.55 + lanes * 1.5, windK), 1.0, freshK);
   let pat = foamPattern(xz, F.camPos.w);
-  let fw = fwidth(pat) + 0.03;
-  // soft threshold: thin foam is a translucent film, dense foam is opaque white
-  // dense foam has crisp edges, thin decaying foam a soft translucent margin
-  let soft = 0.04 + 0.14 * (1.0 - clamp(cover, 0.0, 1.0));
-  let fm = smoothstep(1.0 - cover - fw - soft, 1.0 - cover + fw + soft, pat);
-  var foamMask = clamp(fm * smoothstep(0.0, 0.5, cover), 0.0, 1.0) * (0.68 + 0.32 * smoothstep(0.3, 0.9, cover));
-  // freshly broken crests: dense, almost opaque core
-  foamMask = max(foamMask, smoothstep(0.35, 0.9, fwl.g) * smoothstep(0.25, 0.6, pat + 0.25) * 0.95);
+  // soft coverage threshold on the lace: fresh foam has a short soft rim, aged foam is a translucent
+  // lace whose holes open as it thins (no hard paper edges)
+  let cv = clamp(cover, 0.0, 1.2);
+  let soft = mix(0.2, 0.07, freshK) + fwidth(lace) + 0.02;
+  let fm = smoothstep(1.0 - cv - soft, 1.0 - cv + soft, lace);
+  var foamMask = fm * mix(0.62, 0.92, freshK) * smoothstep(0.0, 0.35, cv);
+  // freshly broken crests: a bright bubbly core, still textured, never a flat sheet
+  let bubC = textureSample(foamTex, sampR, r1 * 0.67 + vec2f(0.21, 0.53)).g;
+  foamMask = max(foamMask, smoothstep(0.3, 0.95, fwl.g) * (0.62 + 0.33 * bubC) * smoothstep(0.1, 0.45, lace + 0.25 * fwl.g));
+  foamMask = max(foamMask, rainSplash * 0.8);
+  // free-standing streaks over the whole sea once the wind tears foam off the crests: marbled
+  // lines (lace inside), denser in the gusts; a faint marbling of old foam between them
+  let field = smoothstep(0.38, 0.68, fieldN + 0.25 * windK);
+  let lineM = smoothstep(0.5, 0.74, streakN) * (0.35 + 0.65 * smoothstep(0.25, 0.7, lace));
+  let marble = smoothstep(0.55, 0.8, laceA) * smoothstep(0.4, 0.62, stB) * 0.3;
+  foamMask = max(foamMask, windK * windK * field * (lineM * 0.8 + marble) * (0.5 + 0.5 * smoothstep(0.25, 0.75, gustN)) * F.foamP.z);
   // submerged bubbles brighten and tint the water just beneath foam
   body += F.sssCol.rgb * (sunE * 0.05 + ambient * 0.35) * clamp(cover, 0.0, 1.0);
   body += vec3f(0.10, 0.32, 0.30) * skyUp * fwl.g * 0.35;
   // aerated wake water: bubble clouds under the surface glow pale turquoise, strongest when young
   let aer = smoothstep(0.2, 1.0, trail * (0.35 + 0.9 * rag)) * F.wake2.z * (0.06 + 0.94 * exp(-wt.b / 14.0));
   body = mix(body, vec3f(0.075, 0.25, 0.24) * (skyHemi * 1.2 + sunE * max(Ld.y, 0.0) * 0.45), clamp(aer * 0.6, 0.0, 0.6));
+  // [swarm:ocean] propeller wash right aft of the transom: a widening lane of bubble-filled water
+  // glowing pale turquoise, strongest at speed, fading over ~4 ship lengths of the trail
+  {
+    let hl = F.shipP2.x; let hb = F.shipP2.y;
+    let back = -shp.z - hl;
+    let pw = smoothstep(-2.0, 3.0, back) * exp(-max(back, 0.0) / (hl * 2.5))
+           * (1.0 - smoothstep(hb * (0.45 + 0.05 * back), hb * (0.8 + 0.08 * back), abs(shp.w)))
+           * smoothstep(0.5, 4.0, F.shipP2.w) * step(0.01, hl) * (0.6 + 0.4 * rag);
+    body = mix(body, vec3f(0.09, 0.33, 0.30) * (skyHemi * 1.3 + sunE * max(Ld.y, 0.0) * 0.5), clamp(pw, 0.0, 1.0) * 0.75);
+  }
   // shallow water near the islands: sandy turquoise, and surf where the waves run up the shore
   let depth = -landH(xz);
   let sn = textureSample(foamTex, sampR, xz * 0.045 + vec2f(0.13, 0.71)).r;
@@ -488,6 +570,15 @@ fn shipShade(xz: vec2f) -> vec4f {
     col += refl * Fr * F.bolt.w * 0.6;
   }
   col = mix(col, foamLit, foamMask * 0.95);
+  // [swarm:ocean] storm force: spume torn off the breaking crests hangs as a thin white veil just
+  // downwind of them (blurred, upwind-shifted freshness of the coarse foam clipmap)
+  let spK = smoothstep(19.0, 28.0, U10);
+  if (spK > 0.0) {
+    let up = (xz - wd * 4.0) / F.lodP.w;
+    let spm = max(textureSampleLevel(foamWorld, sampR, up, 1u, 2.0).g * w1, fresh * (1.0 - w1)) * 1.2
+            + textureSampleLevel(foamWorld, sampR, up, 1u, 4.0).g * w1 * 0.6;
+    col = mix(col, foamLit * 0.85, clamp(spm, 0.0, 1.0) * spK * 0.22);
+  }
 
   // ---- aerial perspective ----
   // aerial perspective: atmosphere extinction plus a marine haze floor

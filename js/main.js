@@ -4,15 +4,22 @@
 // apart from the unavoidable swap-chain view and command buffer objects).
 import { N, CASCADES, SKY_W, SKY_H, ENV_SIZE, ENV_MIPS, FRAME_WGSL as FRAME_WGSL_LOCAL } from './wgsl/common.js';
 import { SIM_INIT, SIM_EVOLVE, FFT_ROWS, FFT_COLS, SIM_MIPS, FOAM_TEX, RGBA8_MIPS, FOAM_UPDATE, ARRAY16_MIPS, FOAM_RES } from './wgsl/sim.js';
-import { TRANS_LUT, MS_LUT, SKYVIEW_LUT, ENV_CUBE, CUBE_MIPS, SUN_VIS } from './wgsl/sky.js';
+import { TRANS_LUT, MS_LUT, SKYVIEW_LUT, ENV_CUBE, CUBE_MIPS, SUN_VIS, skyEphemeris, enuToScene, buildStars } from './wgsl/sky.js';   // [swarm:sky]
 import { OCEAN, SKY_BG, HEIGHT_PROBE, SHIP_PROBE } from './wgsl/ocean.js';
 import { makeSpray } from './spray.js';
+import { makeBeams } from './beams.js';
+import { makeLights, PLUME_N } from './lights.js';
+import { createRain } from './rain.js';   // [swarm:rain]
 import { MESH_WGSL, STRIDE, placeholderShip, flattenThree, normalizeShip } from './mesh.js';
-import { ISLANDS, islandMesh, landHeight, landHeightMap, LAND_RES } from './world.js';
-import { makeLife, MODELS, PROBE_N } from './life.js';
+import { ISLANDS, islandMesh, landHeight, landHeightMap, LAND_RES, lampPos } from './world.js';
+import { makeLighthouse } from './lighthouse.js';   // [swarm:coast]
+import { makeLife, MODELS, PROBE_N, LIFE_FX } from './life.js';
 import { RIGS } from './rigs.js';
+import { makeTraffic } from './traffic.js';   // [swarm:traffic]
 import { WAKE_SIZE, WAKEH_RES, TRAIL_RES, WAKE_SRC, WAKE_WAVES, WAKE_TRAIL, makeWakeSources } from './wake.js';
 import { BLOOM_DOWN, BLOOM_UP, COMPOSITE } from './wgsl/post.js';
+import { makeGlass } from './glass.js';   // [swarm:bridge]
+import { EXPOSURE } from './wgsl/exposure.js';
 
 const qs = new URLSearchParams(location.search);
 const DBG = Number(qs.get('dbg')) || 0;
@@ -58,8 +65,12 @@ export const P = {
   wakeFreshDecay: 0.30,
   recolor: 1, deckY: 3.3, bootH: -0.6,
   sat: 1.05, contrast: 1.06, warmth: -0.19, grain: 0.035, lift: 0.0, vignette: 0.10,
+  ca: 0.0035, flare: 0, lens: 0,   // [swarm:camera] chromatic aberration, lens flare gain, water drops on the lens on/off (flare and drops off by default: they read as effects)
   strikeT: -1,         // rig time of a lightning strike (s); < 0 = none
   boltGain: 900, boltWidth: 0.6, flashGain: 0.7, burst: 0.02,
+  // [swarm:sky] night sky date/place ('' = tonight, 'YYYY-MM-DD' = that night, full ISO = that instant),
+  // in-cloud flashes in storms (0 = off), star / Milky Way gains
+  skyDate: qs.get('date') || '', lat: 52, lon: -20, icFlash: 1, starGain: 1, mwGain: 1,
   vol: 1,              // volumetric clouds in the sky background
   volBase: 0.9, volTop: 2.4, volExt: 30, volSteps: 64, volErode: 0.45, volAmb: 1.0, volSun: 1.0,
 };
@@ -363,6 +374,9 @@ async function main() {
     vertex: { module: compMod, entryPoint: 'vs' },
     fragment: { module: compMod, entryPoint: 'fs', targets: [{ format: swapFormat }] },
   });
+  const glass = await makeGlass(device, HDR);   // [swarm:bridge] wheelhouse windscreen pass
+  let bridgeOn = false;                         // [swarm:bridge] set by the bridge camera each frame
+  const expoPipe = await computePipe(EXPOSURE, 'exposure');
 
   // land height map: the ocean reads it for shallow water, surf and calmer waves near shore
   const landTex = device.createTexture({ size: [LAND_RES, LAND_RES], format: 'r16float', usage: TU.TEXTURE_BINDING | TU.COPY_DST });
@@ -370,7 +384,22 @@ async function main() {
   const bgOcean = [0, 1].map((i) => bg(oceanPipe, [{ buffer: frameUBO }, transView, skyView, sampClamp,
     fullArr(dispTex), fullArr(derivTex), fullArr(momTex), foamTex.createView(), envCubeView, sampRepeat,
     fullArr(foamW[i]), { buffer: sunVisBuf }, wakeH.createView(), wakeT[i].createView(), landTex.createView()], 'ocean' + i));
-  const bgSky = bg(skyPipe, [{ buffer: frameUBO }, transView, skyView, sampClamp], 'sky');
+  // [swarm:sky] night sky data: star catalogue + cell index, moon albedo map, own uniform block
+  const skyXF = new Float32Array(56);
+  const skyXBuf = mkBuf(skyXF.byteLength, GU.UNIFORM | GU.COPY_DST, 'sky extras');
+  let starD = { stars: new Float32Array(8), cells: new Uint32Array(6 * 20 * 20 + 2) };
+  let moonPx = new Uint8Array(128 * 64).fill(110);
+  try {
+    const [sb, mb] = await Promise.all(['assets/sky/stars.bin', 'assets/sky/moon.bin'].map((u) => fetch(u).then((r) => { if (!r.ok) throw new Error(u); return r.arrayBuffer(); })));
+    starD = buildStars(sb); moonPx = new Uint8Array(mb);
+  } catch (e) { console.warn('sky data', e); }
+  const starBuf = mkBuf(starD.stars.byteLength, GU.STORAGE | GU.COPY_DST, 'stars');
+  const cellBuf = mkBuf(starD.cells.byteLength, GU.STORAGE | GU.COPY_DST, 'star cells');
+  device.queue.writeBuffer(starBuf, 0, starD.stars); device.queue.writeBuffer(cellBuf, 0, starD.cells);
+  const moonTex = device.createTexture({ size: [128, 64], format: 'r8unorm', usage: TU.TEXTURE_BINDING | TU.COPY_DST });
+  device.queue.writeTexture({ texture: moonTex }, moonPx, { bytesPerRow: 128 }, [128, 64]);
+  const bgSky = bg(skyPipe, [{ buffer: frameUBO }, transView, skyView, sampClamp,
+    { buffer: skyXBuf }, { buffer: starBuf }, { buffer: cellBuf }, moonTex.createView()], 'sky');
 
   // ---- opaque meshes: ship + cliffs ----
   const meshMod = await shader(MESH_WGSL, 'mesh');
@@ -391,6 +420,8 @@ async function main() {
   const shadowView = shadowTex.createView();
   const shadowSamp = device.createSampler({ compare: 'less', magFilter: 'linear', minFilter: 'linear' });
   const meshBGL = meshPipe.getBindGroupLayout(0);
+  // [swarm:traffic] distant ships on the horizon (js/traffic.js)
+  const traffic = await makeTraffic(device, { HDR, MSAA, frameUBO, transView, skyView, samp: sampClamp, envView: envCubeView, sunVisBuf });
   const treePipe = await device.createRenderPipelineAsync({
     label: 'trees', layout: 'auto',
     vertex: { module: meshMod, entryPoint: 'vsTree', buffers: [{ arrayStride: 16, stepMode: 'instance', attributes: [{ shaderLocation: 0, offset: 0, format: 'float32x4' }] }] },
@@ -481,12 +512,15 @@ async function main() {
     { binding: 0, resource: { buffer: frameUBO } }, { binding: 1, resource: transView }, { binding: 2, resource: skyView },
     { binding: 3, resource: sampClamp }, { binding: 4, resource: envCubeView }, { binding: 5, resource: { buffer: sunVisBuf } },
     { binding: 8, resource: { buffer: cliffs[0].ubo } }] });
+  const lighthouse = await makeLighthouse(device, { frameUBO, hdr: HDR, msaa: MSAA, lamp: lampPos() });   // [swarm:coast]
   const spray = makeSpray(6000);
   const sprayBuf = mkBuf(spray.data.byteLength, GU.VERTEX | GU.COPY_DST, 'spray');
   const sprayBG = device.createBindGroup({ layout: sprayPipe.getBindGroupLayout(0), entries: [
     { binding: 0, resource: { buffer: frameUBO } }, { binding: 1, resource: transView }, { binding: 2, resource: skyView },
     { binding: 3, resource: sampClamp }, { binding: 4, resource: envCubeView }, { binding: 5, resource: { buffer: sunVisBuf } }] });
   let sprayN = 0;
+  const beams = await makeBeams({ device, frameUBO, HDR, MSAA });   // [swarm:lights]
+  const rain = createRain(device, { MSAA, HDR, frameUBO, transView, skyView, sampClamp, envCubeView, sunVisBuf, shader, qs }); await rain.init();   // [swarm:rain]
   const shipUrl = qs.get('ship') || (qs.get('noship') === '1' ? '' : 'assets/ship/osv.glb');
   if (!qs.has('ship') && shipUrl) { qs.set('shipLen', qs.get('shipLen') || '62'); qs.set('draft', qs.get('draft') || '4.5'); qs.set('flip', qs.get('flip') || '1'); }
   if (shipUrl) {
@@ -499,6 +533,7 @@ async function main() {
         flip: qs.get('flip') === '1', yaw: Number(qs.get('shipYaw')) || 0 });
       const tv = m.tex ? { base: await uploadImage(m.tex.base, true), mr: await uploadImage(m.tex.mr, false), nrm: await uploadImage(m.tex.nrm, false) } : null;
       ship = makeMesh(m, 'ship', tv);
+      ship.verts = m.verts;   // [swarm:motion] hull profile for slamming and green water
       log('ship loaded: ' + m.idx.length / 3 + ' tris, bounds ' + JSON.stringify(m.bounds));
     } catch (e) { log('ship load failed: ' + e); }
   }
@@ -528,6 +563,7 @@ async function main() {
       await Promise.all(Object.entries(MODELS).map(async ([name, spec]) => {
         try {
           const g = await loader.loadAsync(`assets/world/${spec.file || 'raw/' + name}.glb`);
+          if (spec.paint) g.scene.traverse((o) => [].concat(o.material || []).forEach((mt) => { const c = spec.paint[mt.name]; if (c) { mt.color.setRGB(c[0], c[1], c[2]); mt.roughness = c[3]; mt.metalness = 0; } }));   // [swarm:life] repaint (whale)
           const m = normalizeShip(flattenThree(THREE, g.scene), { length: spec.len, draft: spec.draft, flip: spec.flip, yaw: spec.yaw });
           const tv = m.tex ? { base: await uploadImage(m.tex.base, true), mr: m.tex.mr ? await uploadImage(m.tex.mr, false) : null, nrm: m.tex.nrm ? await uploadImage(m.tex.nrm, false) : null } : null;
           const base = makeMesh(m, name, tv);
@@ -581,8 +617,14 @@ async function main() {
   // --------------------------------------------------------------------------------------
   const BLOOM_LEVELS = 8;
   const linSamp = device.createSampler({ magFilter: 'linear', minFilter: 'linear', addressModeU: 'clamp-to-edge', addressModeV: 'clamp-to-edge' });
-  const compUBO = mkBuf(48, GU.UNIFORM | GU.COPY_DST, 'composite ubo');
-  const compData = new Float32Array(12);
+  const compUBO = mkBuf(64, GU.UNIFORM | GU.COPY_DST, 'composite ubo');
+  const compData = new Float32Array(16);
+  // auto exposure: metering params, adapted state (GPU), and a small readback for the UI / tools
+  const expoUBO = mkBuf(32, GU.UNIFORM | GU.COPY_DST, 'exposure ubo');
+  const expoData = new Float32Array(8);
+  const expoBuf = mkBuf(16, GU.STORAGE | GU.COPY_SRC | GU.COPY_DST, 'exposure state');
+  const expoRead = mkBuf(16, GU.MAP_READ | GU.COPY_DST, 'exposure read');
+  let expoPending = false, expoState = [0, 0, 0, 0], lensWet = 0, bgExpo = null;
   const bloomUBOs = [];
   for (let i = 0; i < BLOOM_LEVELS * 2; i++) bloomUBOs.push(mkBuf(16, GU.UNIFORM | GU.COPY_DST, 'bloom ubo'));
 
@@ -640,7 +682,8 @@ async function main() {
       upBGs.push(bg(upPipe, [bv[m], linSamp, { buffer: ubo }]));
       upPasses.push({ colorAttachments: [{ view: bv[m - 1], loadOp: 'load', storeOp: 'store' }] });
     }
-    bgComp = bg(compPipe, [hdrView, bv[0], linSamp, { buffer: compUBO }]);
+    bgComp = bg(compPipe, [hdrView, bv[0], linSamp, { buffer: compUBO }, { buffer: expoBuf }]);
+    bgExpo = bg(expoPipe, [bv[2], { buffer: expoUBO }, { buffer: expoBuf }]);
   }
 
   // --------------------------------------------------------------------------------------
@@ -673,6 +716,9 @@ async function main() {
   // night: the sun hands over to the moon as the light once it is well below the horizon
   const nightK = () => { const u = Math.min(1, Math.max(0, (0.5 - P.sunElev) / 5.5));   // eyes adapt through twilight
     return u * u * (3 - 2 * u); };
+  // auto exposure tuning: EV/s towards brighter / darker scenes, compensation for scenes darker than the
+  // reference daylight log2 luminance (1 = full, 0 = none), and that reference (measured on the calm wide view)
+  const EXPO = { up: 3.0, down: 1.0, comp: 0.4, ref: -1.3 };   // ref: SIM.exposure().adaptedLog2L on calm_wide, so the day look == P.exposure; comp 0.4 keeps most of the hand-set storm darkening
   const atmoF = new Float32Array(4);
   const proj = new Float32Array(16), view = new Float32Array(16), viewProj = new Float32Array(16);
   const LOOP = 600.0;  // s, spectrum time loop (frequencies quantised to it)
@@ -741,18 +787,45 @@ async function main() {
   // --------------------------------------------------------------------------------------
   // Ship state, buoyancy dynamics, orbit camera
   // --------------------------------------------------------------------------------------
-  const S = { x: 0, z: 0, heave: 0, pitch: 0, roll: 0, vh: 0, vp: 0, vr: 0, h: null, pending: false };
+  // [swarm:motion] begin: seakeeping, slamming, green water, prop churn
+  // Each mode is a damped oscillator driven by the sea surface under the hull (Froude-Krylov fit of
+  // 15 probes; waves shorter than the hull average out, as in a real RAO). Periods and damping of an
+  // offshore supply vessel: heave and pitch ~5-6 s and well damped (wave radiation), roll ~8-9 s and
+  // lightly damped (linear + quadratic bilge-keel damping), so beam seas near the roll period build up.
+  const S = { x: 0, z: 0, heave: 0, pitch: 0, roll: 0, vh: 0, vp: 0, vr: 0, h: null, pending: false,
+    rel: 0, vrel: 0, emerged: false, slamT: -99, slamI: 0, slamNew: 0, slams: 0, green: 0, greenAft: 0, prof: null,
+    churn: 0, vPrev: null };
+  const lightsStep = makeLights({ beams, P, S, cam, qs, nightK: () => nightK(), spray: () => spray, ship: () => ship, rot: () => shipRot, time: () => rigTime });
   const shipLen = () => ship.bounds.max[0] - ship.bounds.min[0];
   const shipBeam = () => ship.bounds.max[2] - ship.bounds.min[2];
   function shipAxes() {
     const y = P.shipHeading * D2R;
     return { y, fx: Math.cos(y), fz: -Math.sin(y), px: Math.sin(y), pz: Math.cos(y) };
   }
+  // hull profile from the mesh, once: per station the half breadth, deck edge height and keel depth
+  function hullProfile() {
+    const v = ship.verts, b = ship.bounds, n = 48, x0 = b.min[0], dx = (b.max[0] - b.min[0]) / n;
+    const half = new Float32Array(n), deck = new Float32Array(n).fill(-9), keel = new Float32Array(n).fill(9);
+    const bin = (x) => Math.min(n - 1, Math.max(0, Math.floor((x - x0) / dx)));
+    for (let k = 0; k < v.length; k += STRIDE) {
+      const i = bin(v[k]), y = v[k + 1];
+      if (y > -1 && y < 4) half[i] = Math.max(half[i], Math.abs(v[k + 2]));
+      keel[i] = Math.min(keel[i], y);
+    }
+    // deck: the lowest upward-facing surface above the waterline inside the hull (main deck, forecastle)
+    deck.fill(99);
+    for (let k = 0; k < v.length; k += STRIDE) {
+      const i = bin(v[k]), y = v[k + 1];
+      if (v[k + 4] > 0.85 && y > 1.5 && y < 14 && Math.abs(v[k + 2]) < 0.9 * half[i]) deck[i] = Math.min(deck[i], y);
+    }
+    for (let i = 0; i < n; i++) if (deck[i] > 98) deck[i] = i > 0 ? deck[i - 1] : 4;
+    return { n, x0, dx, half: Array.from(half), deck: Array.from(deck), keel: Array.from(keel), bin };
+  }
   function writeShipPoints() {
     const a = shipAxes(), L = shipLen() * 0.42, B = shipBeam() * 0.36;
     shipLocal.length = 0;
     for (const u of [-1, -0.5, 0, 0.5, 1]) for (const v of [-1, 0, 1]) shipLocal.push([u * L, v * B]);
-    shipLocal.push([0, 0]);
+    shipLocal.push([shipLen() * 0.47, 0]);           // the stem, for slamming and green water (not in the fit)
     shipLocal.forEach(([u, v], i) => { shipPts[i * 2] = S.x + a.fx * u + a.px * v; shipPts[i * 2 + 1] = S.z + a.fz * u + a.pz * v; });
     device.queue.writeBuffer(shipPtsUBO, 0, shipPts);
   }
@@ -760,18 +833,60 @@ async function main() {
     const a = shipAxes();
     const sw = P.shipSway || 0, dr = P.shipDrift || [0, 0];
     S.x += (a.fx * P.shipSpeed + a.px * sw + dr[0]) * dt; S.z += (a.fz * P.shipSpeed + a.pz * sw + dr[1]) * dt;
+    // propeller churn: thrust out of step with the speed (accelerating, stopping, going astern)
+    if (dt > 0) {
+      const v = P.shipSpeed, thr = P.throttle || 0;
+      const acc = S.vPrev === null ? 0 : (v - S.vPrev) / dt; S.vPrev = v;
+      const tgt = Math.min(1.5, Math.abs(acc) * 1.2 + Math.max(0, Math.abs(thr) * 8 - Math.abs(v)) * 0.12 + (thr < -0.02 ? 0.6 * -thr : 0));
+      S.churn += (tgt - S.churn) * Math.min(1, dt / 0.6);
+    }
     if (!S.h) return;
+    if (!S.prof && ship.verts) S.prof = hullProfile();
     let m = 0, bu = 0, uu = 0, cv = 0, vv = 0;
-    shipLocal.forEach(([u, v], i) => { m += S.h[i]; bu += S.h[i] * u; uu += u * u; cv += S.h[i] * v; vv += v * v; });
-    m /= shipLocal.length;
+    for (let i = 0; i < 15; i++) { const [u, v] = shipLocal[i], hh = S.h[i]; m += hh; bu += hh * u; uu += u * u; cv += hh * v; vv += v * v; }
+    m /= 15;
     const tp = Math.atan(bu / uu), tr = -Math.atan(cv / vv) + P.heel * D2R;
+    const g = 9.81, B = shipBeam(), dr0 = Number(qs.get('draft')) || 4.5;
+    const wH = Math.sqrt(g / (1.55 * dr0)), wP = wH * 1.06;          // T ~ 5.3 s and 5.0 s
+    const wR = 2 * Math.PI * Math.sqrt(0.12 * B) / (0.8 * B);         // T = 0.8 B / sqrt(GM), GM ~ 0.12 B
     const n = Math.max(1, Math.ceil(dt / 0.005)), h = dt / n;
     for (let i = 0; i < n; i++) {
-      S.vh += (1.6 * 1.6 * (m - S.heave) - 2 * 0.6 * 1.6 * S.vh) * h; S.heave += S.vh * h;
-      S.vp += (1.3 * 1.3 * (tp - S.pitch) - 2 * 0.5 * 1.3 * S.vp) * h; S.pitch += S.vp * h;
-      S.vr += (1.0 * (tr - S.roll) - 2 * 0.22 * 1.0 * S.vr) * h; S.roll += S.vr * h;
+      S.vh += (wH * wH * (m - S.heave) - 2 * 0.28 * wH * S.vh) * h; S.heave += S.vh * h;
+      S.vp += (wP * wP * (tp - S.pitch) - 2 * 0.32 * wP * S.vp) * h; S.pitch += S.vp * h;
+      S.vr += (wR * wR * (tr - S.roll) - (2 * 0.05 * wR + 0.35 * Math.abs(S.vr)) * S.vr) * h; S.roll += S.vr * h;
     }
+    S.roll = Math.max(-0.5, Math.min(0.5, S.roll));
+    // bow relative motion at the stem (+ = water above the static waterline there)
+    const pr = S.prof; if (!pr || dt <= 0) return;
+    const us = shipLocal[15][0], rel = S.h[15] - (S.heave + Math.sin(S.pitch) * us);
+    S.vrel += ((rel - S.rel) / dt - S.vrel) * Math.min(1, dt / 0.08); S.rel = rel;
+    const iS = pr.bin(us), dF = Math.max(0.8, -pr.keel[iS]), Fb = pr.deck[Math.min(pr.n - 1, iS)];
+    // slamming (Ochi): the forefoot leaves the water and re-enters faster than 0.093 sqrt(g L)
+    if (rel < -dF) S.emerged = true;
+    else if (S.emerged && rel > -dF + 0.25) {
+      S.emerged = false;
+      const vth = 0.093 * Math.sqrt(g * shipLen());
+      if (S.vrel > vth) {
+        S.slamI = Math.min(1.5, 0.35 + (S.vrel - vth) / 3); S.slamT = rigTime; S.slamNew = S.slamI; S.slams++;
+        S.vp += 0.012 * S.slamI;                     // the impact lifts the bow
+      }
+    }
+    S.green = Math.max(0, rel - Fb);                 // water over the bow bulwark
+    // aft deck: the low cargo deck takes water over the stern and sides
+    const iA = pr.bin(shipLocal[1][0]), FbA = pr.deck[iA];
+    let ga = 0;
+    for (let i = 0; i < 3; i++) ga = Math.max(ga, S.h[i] - (S.heave + Math.sin(S.pitch) * shipLocal[i][0] - Math.sin(S.roll) * shipLocal[i][1]) - FbA);
+    S.greenAft = Math.max(0, ga);
+    if (S.forceGreen) { S.green = S.forceGreen; S.greenAft = S.forceGreen; }   // test hook
   }
+  // hull shudder after a slam: the 2-node vertical vibration of the hull (~2.8 Hz), live chase and bridge cameras only
+  function shudderCam() {
+    const t = rigTime - S.slamT;
+    if (t < 0 || t > 3) return;
+    const k = S.slamI * Math.exp(-t / 0.7) * (orbit.mode === 'bridge' ? 1 : 0.5), w = 2 * Math.PI * 2.8;
+    cam.y += 0.05 * k * Math.sin(w * t); cam.pitch += 0.0035 * k * Math.sin(w * t + 1.1); cam.yaw += 0.0012 * k * Math.sin(w * 1.3 * t);
+  }
+  // [swarm:motion] end
   const freeCam = qs.get('free') === '1';
   const rigName = qs.get('rig');
   const orbit = { az: 150, el: 6, dist: 70, fov: 46, ty: 8, idle: 0, tilt: 0, mode: 'orbit', yawS: null, look: [0, -5], eye: [0.76, 0.57] };
@@ -845,13 +960,19 @@ async function main() {
     const a = shipAxes();
     const yaw = a.y + orbit.look[0] * D2R;
     cam.yaw = Math.atan2(Math.cos(yaw), Math.sin(yaw));
-    cam.pitch = S.pitch * Math.cos(orbit.look[0] * D2R) + orbit.look[1] * D2R - 0.05;
+    // the eye rides the hull but the head steadies a little: 80 % of the pitch, lagging ~0.3 s, so the window
+    // frame (drawn by the glass pass in ship space) moves gently against the view instead of the view jolting
+    bridgeOn = true;
+    const pf = 0.8 * S.pitch;
+    orbit.pS = orbit.pS === undefined || !(dt > 0) ? pf : orbit.pS + (pf - orbit.pS) * Math.min(1, dt / 0.3);
+    cam.pitch = orbit.pS * Math.cos(orbit.look[0] * D2R) + orbit.look[1] * D2R - 0.05;
     const asp = W / H, tf = Math.tan(60 * D2R * 0.5);
     cam.fovY = asp < 1 ? 2 * Math.atan(tf / asp) : 60 * D2R;
     void L; void dt;
   }
   function updateOrbitCamera(dt, t) {
     let o = orbit;
+    bridgeOn = false;   // [swarm:bridge]
     if (!rigName && orbit.mode === 'bridge') { updateBridgeCamera(dt); return; }
     if (rigName && RIGS[rigName]) { o = RIGS[rigName](t); if (o.bridge) { orbit.look = o.bridge; updateBridgeCamera(dt); return; } }
     // slow auto-spin only when left alone for a while with the ship stopped
@@ -872,6 +993,7 @@ async function main() {
     const asp = W / H, tf = Math.tan(o.fov * D2R * 0.5);
     cam.fovY = asp < 1 ? 2 * Math.atan(tf / asp) : o.fov * D2R;
   }
+  let shipWet = 0;   // [swarm:ship]
   const shipRot = new Float32Array(16), lightVP = new Float32Array(16);
   function writeMeshUniforms(flash, flashPos) {
     const a = shipAxes();
@@ -896,6 +1018,7 @@ async function main() {
       u[52] = fP[0] - cam.x; u[53] = fP[1] - cam.y; u[54] = fP[2] - cam.z; u[55] = fR;
       u[56] = m.hasTex ? 1 : 0; u[57] = isShip && P.recolor ? 1 : 0; u[58] = P.deckY; u[59] = P.bootH;
       if (anim) u.set(anim, 60); else u.fill(0, 60, 64);
+      if (isShip) u[61] = shipWet;   // [swarm:ship] spray wetness of the bow and house front
       device.queue.writeBuffer(m.ubo, 0, u);
     };
     put(ship, shipRot, S.x - cam.x, S.heave - cam.y, S.z - cam.z, true);
@@ -1043,6 +1166,50 @@ async function main() {
     device.queue.writeBuffer(boltVB, 0, boltData, 0, v * 6);
     return out;
   }
+  // [swarm:sky] in-cloud / cloud-to-cloud flashes round the horizon in storms. Stateless: each
+  // 1.3 s slot of rig time may hold one flash (2-5 flickers), so film renders are deterministic.
+  const IC_SLOT = 1.3;
+  const icRate = () => 0.45 * P.icFlash * Math.min(1, Math.max(0, ((P.storm || 0) - 0.55) / 0.4));
+  function icEvent(k) {
+    const r = rng((k * 2654435761) ^ 0x5bd1e995);
+    if (r() >= icRate()) return null;
+    const t = k * IC_SLOT + r() * IC_SLOT * 0.6, az = r() * 2 * Math.PI - Math.PI, el = (1.5 + r() * 12) * D2R;
+    const dist = 4000 + r() * 16000, near = Math.sqrt(8000 / dist);
+    const sh = (8 + 12 * r()) * D2R * near, sv = sh * (0.35 + 0.3 * r());
+    const pulses = []; let tp = 0;
+    for (let i = 2 + Math.floor(r() * 4); i > 0; i--) { pulses.push([tp, 0.4 + 0.6 * r()]); tp += 0.04 + r() * 0.18; }
+    return { t, az, el, sh, sv, dist, I: (0.35 + 0.65 * r()) * near, pulses, kind: 'ic' };
+  }
+  const icEnv = (ev, dt) => { let e = 0; for (const [t0, a] of ev.pulses) if (dt >= t0) e = Math.max(e, a * Math.exp(-(dt - t0) * 20)); return dt < 0 ? 0 : e; };
+  const icOut = { fl: new Float32Array(16), I: new Float32Array(4), sum: 0 };
+  function icFlashes(t, bolt) {
+    icOut.I.fill(0); icOut.sum = 0;
+    let n = 0;
+    const k1 = Math.floor(t / IC_SLOT);
+    for (let k = k1 - 1; k <= k1 && n < 3; k++) {
+      const ev = icEvent(k); if (!ev) continue;
+      const e = icEnv(ev, t - ev.t); if (e < 0.002) continue;
+      icOut.fl.set([ev.az, ev.el, ev.sh, ev.sv], n * 4); icOut.I[n] = 1.6 * ev.I * e; icOut.sum += icOut.I[n]; n++;
+    }
+    if (bolt.on) {   // the scripted strike lights its own cloud from inside, round the top of the bolt
+      const dx = bolt.pos[0] - cam.x, dy = bolt.pos[1] + 850 - cam.y, dz = bolt.pos[2] - cam.z, h = Math.hypot(dx, dz);
+      icOut.fl.set([Math.atan2(dx, -dz), Math.atan2(dy, h), 0.35, 0.18], 12); icOut.I[3] = 3.0 * bolt.env; icOut.sum += icOut.I[3];
+    }
+    return icOut;
+  }
+  // flash events with start time in (t0, t1] (rig time): for thunder (@audio)
+  function flashEvents(t0, t1) {
+    const out = [];
+    for (let k = Math.floor(t0 / IC_SLOT) - 1; k <= Math.floor(t1 / IC_SLOT); k++) {
+      const ev = icEvent(k);
+      if (ev && ev.t > t0 && ev.t <= t1) out.push({ t: ev.t, az: ev.az / D2R, dist: ev.dist, I: ev.I, kind: 'ic' });
+    }
+    if (P.strikeT > t0 && P.strikeT <= t1) {
+      const d = strikeAt ? Math.hypot(strikeAt[0] - cam.x, strikeAt[1] - cam.z) : Math.hypot(S.x - cam.x, S.z - cam.z);
+      out.push({ t: P.strikeT, az: 0, dist: d, I: 1, kind: 'cg' });
+    }
+    return out;
+  }
   function drawLightning(rp, fl) {
     if (!fl.on || !boltVerts) return;
     rp.setPipeline(boltPipe);
@@ -1124,6 +1291,40 @@ async function main() {
   let simTime = Number(qs.get('t')) || 0;
   let frameIndex = 0;
 
+  // [swarm:sky] ephemeris cache and the sky-extras uniform block
+  let ephKey = '', ephV = null;
+  function skyEph() {
+    const day = P.skyDate || new Date().toISOString().slice(0, 10);
+    const k = day + '|' + P.lat + '|' + P.lon;
+    if (k !== ephKey) { ephKey = k; ephV = skyEphemeris(P.skyDate && P.skyDate.length > 10 ? P.skyDate : day, P.lat, P.lon); }
+    return ephV;
+  }
+  function writeSkyX(t, ic) {
+    const x = skyXF, ep = skyEph();
+    const night = P.sunElev < -4;
+    // turn the sky so the moon sits at the preset azimuth (the ship's heading is ours to choose)
+    const mAz = Math.atan2(ep.moon[0], ep.moon[2]);
+    const dAz = P.sunAzim * D2R + 2.6 - mAz;
+    const T = (v) => enuToScene(v, dAz);
+    const c0 = T(ep.cols[0]), c1 = T(ep.cols[1]), c2 = T(ep.cols[2]);   // scene images of the J2000 axes
+    // dark adaptation: the dimmer the moonlight, the more of the faint sky the eye picks up
+    const adapt = 1 / Math.sqrt(ep.moon[1] > 0.035 ? Math.max(0.12, Math.pow(ep.rel, 0.3)) : 0.06);
+    x[0] = c0[0]; x[1] = c1[0]; x[2] = c2[0]; x[3] = 1.5e-6 * 4 * adapt * P.starGain;
+    x[4] = c0[1]; x[5] = c1[1]; x[6] = c2[1]; x[7] = t % 1000;
+    x[8] = c0[2]; x[9] = c1[2]; x[10] = c2[2]; x[11] = 1.8e-3 * adapt * P.mwGain;
+    const m = T(ep.moon), su = T(ep.sun), gc = T(ep.gc), gp = T(ep.ngp), pn = T(ep.poleENU);
+    const ramp = 14.0 * 0.013 * Math.min(1, Math.max(0, (-4 - P.sunElev) / 3));
+    // disc radiance compressed (eye's local adaptation keeps the maria visible; physical ~2900x would blow out)
+    x.set([m[0], m[1], m[2], ramp * 20], 12);
+    x.set([su[0], su[1], su[2], 0.0012 * (1 - ep.frac) ** 2], 16);
+    x.set([gc[0], gc[1], gc[2], night ? 1 : 0], 20);
+    x.set([gp[0], gp[1], gp[2], 2.5e-4 * adapt], 24);
+    x.set([pn[0], pn[1], pn[2], ep.angR], 28);
+    x.set(ic.fl, 32); x.set(ic.I, 48);
+    const st = P.storm || 0;
+    x[52] = Math.min(1, (P.rain || 0) * 1.2 + st * 0.3); x[53] = Math.max(0, (st - 0.3) / 0.7); x[54] = st; x[55] = 0;
+    device.queue.writeBuffer(skyXBuf, 0, x);
+  }
   function writeFrame(time) {
     const aspect = W / H;
     const tanY = Math.tan(cam.fovY * 0.5), tanX = tanY * aspect;
@@ -1148,7 +1349,13 @@ async function main() {
     f[28] = fx; f[29] = fy; f[30] = fz; f[31] = 0;
     let se = P.sunElev * D2R, sa = P.sunAzim * D2R, sunW = 14.0;
     const nk = nightK();
-    if (P.sunElev < -4) { se = 32 * D2R; sa += 2.6; sunW = 14.0 * 0.013 * Math.min(1, (-4 - P.sunElev) / 3); }   // the moon
+    if (P.sunElev < -4) {   // [swarm:sky] the moon: real altitude and phase for P.skyDate / P.lat / P.lon
+      const ep = skyEph();
+      const ramp = 14.0 * 0.013 * Math.min(1, (-4 - P.sunElev) / 3);
+      sa += 2.6;
+      if (ep.moon[1] > 0.035) { se = Math.asin(ep.moon[1]); sunW = ramp * Math.max(0.12, Math.pow(ep.rel, 0.3)); }
+      else { se = 88 * D2R; sunW = ramp * 0.06; }   // moonless: starlight and airglow only, from overhead (no glitter path)
+    }
     f[32] = Math.sin(sa) * Math.cos(se); f[33] = Math.sin(se); f[34] = -Math.cos(sa) * Math.cos(se); f[35] = sunW;
     f[128] = nk;
     f[36] = W; f[37] = H; f[38] = 1 / W; f[39] = 1 / H;
@@ -1156,7 +1363,7 @@ async function main() {
     f[56] = Math.cos(P.windDir * D2R); f[57] = Math.sin(P.windDir * D2R); f[58] = P.windSpeed;
     f[60] = P.cloudScale; f[61] = P.cloudStretch; f[62] = P.cloudBillow; f[63] = P.cloudWarp;
     f[64] = R0; f[65] = GRID; f[66] = FOAM_LEVEL_SIZE[0]; f[67] = FOAM_LEVEL_SIZE[1];
-    f[68] = P.exposure * (1 + 3.5 * nk); f[69] = P.bloom; f[70] = frameIndex; f[71] = DBG;
+    f[68] = P.exposure; f[69] = P.bloom; f[70] = frameIndex; f[71] = DBG;
     f[72] = P.haze; f[73] = Math.max(cam.y, 10) * 0.001; f[74] = P.veil; f[75] = 0.9;
     // deep water body scatter colour (greenish coastal water), unresolved slope variance
     f[76] = 0.016 * P.turbidity; f[77] = 0.080 * P.turbidity; f[78] = 0.096 * P.turbidity; f[79] = 0.0024;
@@ -1351,44 +1558,31 @@ async function main() {
     rigTime += dt;
     if (window.SIMHOOK) window.SIMHOOK(rigTime, dt);
     updateShip(dt);
+    {   // [swarm:ship] spray wets the bow and the house front (plunges, cruising into a sea, spindrift); dries slowly
+      // uses @motion's S.vrel (+ = bow falling into the sea) and S.green (water over the bow) when present
+      const sp = Math.abs(P.shipSpeed), bowV = S.vrel !== undefined ? -S.vrel : S.vh + S.vp * shipLen() * 0.425;
+      const plunge = Math.max(0, -bowV - 0.6) * Math.min(1, sp / 3 + 0.3);
+      const hit = Math.min(1, plunge * 0.8 + (S.green || 0) + Math.max(0, P.windSpeed * (P.gust || 1) - 11) * 0.05 + Math.max(0, sp - 4.5) * 0.05);
+      shipWet = hit > shipWet ? shipWet + (hit - shipWet) * (1 - Math.exp(-dt / 0.3)) : shipWet * Math.exp(-dt / 90);
+    }
     {
       const a = shipAxes(), hsW = 0.0214 * P.windSpeed * P.windSpeed;
       sprayN = spray.update(dt, { x: S.x, z: S.z, fx: a.fx, fz: a.fz, px: a.px, pz: a.pz, hl: shipLen() * 0.5, hb: shipBeam() * 0.5,
         heave: S.heave, vh: S.vh, vp: S.vp, speed: Math.abs(P.shipSpeed), hs: Math.hypot(hsW, P.swellHs || 0),
-        wx: Math.cos(P.windDir * D2R), wz: Math.sin(P.windDir * D2R), wind: P.windSpeed * (P.gust || 1), cx: cam.x, cz: cam.z });
-      sprayN = Math.min(sprayN, spray.max - 12);
-      const nk = nightK();
-      if ((nk > 0.02 || (P.storm || 0) > 0.5) && ship.bounds) {
-        // navigation lights: masthead and stern (white), port red, starboard green, each with its arc of visibility
-        const b = ship.bounds, R = shipRot, hgt = b.max[1] - b.min[1];
-        const wp = (x, y, z) => [R[0] * x + R[4] * y + R[8] * z + S.x, R[1] * x + R[5] * y + R[9] * z + S.heave, R[2] * x + R[6] * y + R[10] * z + S.z];
-        const zStb = (R[8] * a.px + R[10] * a.pz) > 0 ? 1 : -1;     // which model side is starboard
-        const lights = [
-          [wp(b.max[0] * 0.62, b.min[1] + hgt * 0.97, 0), 0, 'ahead'],
-          [wp(b.max[0] * 0.72, b.min[1] + hgt * 0.55, -zStb * b.max[2] * 0.95), 1, 'port'],
-          [wp(b.max[0] * 0.72, b.min[1] + hgt * 0.55, zStb * b.max[2] * 0.95), 2, 'stbd'],
-          [wp(b.min[0] * 0.98, b.min[1] + hgt * 0.32, 0), 0, 'astern'],
-          [wp(b.max[0] * 0.15, b.min[1] + hgt * 0.62, 0), 3, 'all'],
-        ];
-        const I = Math.max(nk, (P.storm || 0) * 0.5);
-        for (const [p, ci, arc] of lights) {
-          const dx = cam.x - p[0], dz = cam.z - p[2], dl = Math.hypot(dx, dz) || 1;
-          const ca = (dx * a.fx + dz * a.fz) / dl, side = (dx * a.px + dz * a.pz) / dl;
-          const vis = arc === 'all' || (arc === 'ahead' && ca > -0.38) || (arc === 'astern' && ca <= -0.38)
-            || (arc === 'port' && ca > -0.38 && side < 0.05) || (arc === 'stbd' && ca > -0.38 && side > -0.05);
-          if (!vis) continue;
-          const sz = 0.6 + dl * 0.004, d = spray.data;
-          let q = sprayN * 8;
-          d[q] = p[0]; d[q + 1] = p[1]; d[q + 2] = p[2]; d[q + 3] = sz; d[q + 4] = I * (ci === 3 ? 0.5 : 1); d[q + 5] = 10 + ci; d[q + 6] = 0; d[q + 7] = 0;
-          sprayN++; q += 8;
-          d[q] = p[0]; d[q + 1] = -p[1]; d[q + 2] = p[2]; d[q + 3] = sz * 2.5; d[q + 4] = I * (ci === 3 ? 0.4 : 0.7); d[q + 5] = 20 + ci; d[q + 6] = 0; d[q + 7] = 0;
-          sprayN++;
-        }
-      }
+        wx: Math.cos(P.windDir * D2R), wz: Math.sin(P.windDir * D2R), wind: P.windSpeed * (P.gust || 1), cx: cam.x, cz: cam.z,
+        // [swarm:motion] slam burst, green water (ship frame), prop churn
+        slam: S.slamNew, green: S.green, greenAft: S.greenAft, vrel: S.vrel, churn: S.churn, thr: P.throttle || 0,
+        R: shipRot, prof: S.prof, sx: S.x, sz: S.z, sv: P.shipSpeed, b: ship.bounds });
+      S.slamNew = 0;
+      sprayN = Math.min(sprayN, spray.max - 12 - LIFE_FX - PLUME_N);   // [swarm:life] room for life.js splashes
+      sprayN = lightsStep(dt, a, sprayN);   // [swarm:lights] nav lights, deck floodlights, searchlight, funnel plume
+      { const n = life.fxCount(); if (n) { spray.data.set(life.fx.subarray(0, n * 8), sprayN * 8); sprayN += n; } }   // [swarm:life] dolphin splashes, whale blows
       if (sprayN) device.queue.writeBuffer(sprayBuf, 0, spray.data, 0, sprayN * 8);
     }
-    device.queue.writeBuffer(lifePtsUBO, 0, life.update(rigTime, dt, { x: S.x, z: S.z, heading: P.shipHeading * D2R, speed: P.shipSpeed }, lifeBounds));
+    device.queue.writeBuffer(lifePtsUBO, 0, life.update(rigTime, dt, { x: S.x, z: S.z, heading: P.shipHeading * D2R, speed: P.shipSpeed,
+      wind: P.windSpeed * (P.gust || 1), wx: Math.cos(P.windDir * D2R), wz: Math.sin(P.windDir * D2R), hs: Math.hypot(0.0214 * P.windSpeed * P.windSpeed, P.swellHs || 0) }, lifeBounds));   // [swarm:life] weather for the animals
     if (freeCam) updateCamera(dt); else updateOrbitCamera(dt, rigTime);
+    if (!freeCam && !rigName && (orbit.mode === 'chase' || orbit.mode === 'bridge')) shudderCam();   // [swarm:motion] never on film rigs
     simTime += dt;
     if (simTime > LOOP) simTime -= LOOP;
     frameIndex++;
@@ -1401,11 +1595,17 @@ async function main() {
     writeWakeUniforms(dt);
     writeShipPoints();
     const fl = lightning(rigTime);
+    { const ic = icFlashes(rigTime, fl); writeSkyX(rigTime, ic); fl.flash += ic.sum * 0.03; }   // [swarm:sky]
     device.queue.writeBuffer(frameUBO, 104 * 4, boltF);
     writeMeshUniforms(fl.shipLight, fl.pos);
+    rain.update({ rain: P.rain, storm: P.storm, flash: fl.flash, nk: nightK(), cam, S, R: shipRot, bounds: ship.bounds, I: Math.max(nightK(), (P.storm || 0) * 0.5) });   // [swarm:rain]
     selectAll();
     if (nodeCount) device.queue.writeBuffer(instBuf, 0, instData, 0, nodeCount * 4);
 
+    // [swarm:traffic]
+    traffic.update(rigTime, dt, { x: S.x, z: S.z, heading: P.shipHeading * D2R },
+      { x: frameF[16], y: frameF[17], z: frameF[18], fx: frameF[28], fz: frameF[30] },
+      { wind: P.windSpeed, windDir: P.windDir * D2R, swellHs: P.swellHs || 0, swellDir: (P.swellDir || 0) * D2R, storm: P.storm || 0, mist: P.mist, nk: nightK() });
     const enc = device.createCommandEncoder();
     const cp = enc.beginComputePass(computeDesc);
     if (needSpectrum && (rigTime - lastSpecT > 0.25 || rigTime < lastSpecT)) {
@@ -1472,6 +1672,7 @@ async function main() {
       rp.setIndexBuffer(m.ib, 'uint32');
       rp.drawIndexed(m.count);
     }
+    traffic.drawHulls(rp);   // [swarm:traffic]
     if (trees.count) {
       rp.setPipeline(treePipe);
       rp.setBindGroup(0, trees.bg);
@@ -1494,8 +1695,15 @@ async function main() {
       rp.setVertexBuffer(0, sprayBuf);
       rp.draw(6, sprayN);
     }
+    beams.draw(rp);   // [swarm:lights]
+    lighthouse.draw(rp);   // [swarm:coast]
+    traffic.drawFx(rp);   // [swarm:traffic]
+    rain.draw(rp);   // [swarm:rain]
     drawLightning(rp, fl);
     rp.end();
+    // [swarm:bridge] hook: windscreen glass, wipers and wheelhouse over the resolved HDR scene (bridge view only)
+    glass.state.active = bridgeOn && qs.get('glass') !== '0';
+    if (glass.state.active) glass.encode(enc, hdrTex, W, H, { f: frameF, R: shipRot, S, P, dt, flash: fl.flash, night: nightK(), hl: shipLen() * 0.5 });
 
     for (let m = 0; m < BLOOM_LEVELS; m++) {
       const p = enc.beginRenderPass(downPasses[m]);
@@ -1503,6 +1711,17 @@ async function main() {
       p.setBindGroup(0, downBGs[m]);
       p.draw(3);
       p.end();
+    }
+    {
+      // auto exposure: meter the 1/8-res downsample before the up-chain adds the blur levels together
+      expoData[0] = Math.min(dt, 0.1); expoData[1] = Math.log2(P.exposure); expoData[2] = Math.log2(P.exposure) - 2.2; expoData[3] = Math.log2(P.exposure) + 2.17;   // night gain at most 4.5x, as the old nightK exposure
+      expoData[4] = EXPO.up; expoData[5] = EXPO.down; expoData[6] = EXPO.comp; expoData[7] = EXPO.ref;
+      device.queue.writeBuffer(expoUBO, 0, expoData);
+      const ep = enc.beginComputePass();
+      ep.setPipeline(expoPipe);
+      ep.setBindGroup(0, bgExpo);
+      ep.dispatchWorkgroups(1);
+      ep.end();
     }
     for (let i = 0; i < upPasses.length; i++) {
       const p = enc.beginRenderPass(upPasses[i]);
@@ -1512,10 +1731,23 @@ async function main() {
       p.end();
     }
 
-    const nkC = nightK();   // eyes adapt at night: brighter exposure, colour drains to cool blue-grey
-    compData[0] = P.exposure * (1 + 3.5 * nkC); compData[1] = P.bloom; compData[2] = frameIndex % 64; compData[3] = P.vignette;
-    compData[4] = P.sat * (1 - 0.5 * nkC); compData[5] = P.contrast; compData[6] = P.warmth - 0.35 * nkC; compData[7] = P.rain || 0;
+    {
+      // water on the lens: rain, or bow spray when the camera sits close to a working bow; wets fast, dries slowly.
+      // Only the free-roaming cameras: the bridge has its windscreen and the film rigs stay clean.
+      const a = shipAxes(), hl = shipLen() * 0.5;
+      const bd = Math.hypot(cam.x - (S.x + a.fx * hl), cam.y - S.heave, cam.z - (S.z + a.fz * hl));
+      const hs = Math.hypot(0.0214 * P.windSpeed * P.windSpeed, P.swellHs || 0);
+      const sprayP = Math.max(0, 1 - bd / 35) * Math.min(1, Math.max(0, (hs - 0.6) / 2)) * Math.min(1, Math.abs(P.shipSpeed) / 3);
+      const ok = P.lens && !rigName && !freeCam && orbit.mode !== 'bridge';
+      const target = ok ? Math.min(1, Math.max((P.rain || 0) * 0.9, sprayP)) : 0;
+      lensWet += (target - lensWet) * Math.min(1, dt / (target > lensWet ? 2 : 10));
+      if (lensWet < 0.002) lensWet = 0;
+    }
+    // [swarm:camera] post uniforms (screen rain switch: compData[7] = 0 disables the post.js rain streaks)
+    compData[0] = P.exposure; compData[1] = P.bloom; compData[2] = frameIndex % 64; compData[3] = P.vignette;
+    compData[4] = P.sat; compData[5] = P.contrast; compData[6] = P.warmth; compData[7] = (rain.active || glass.state.active) ? 0 : (P.rain || 0);   // [swarm:rain] 3D rain replaces it; [swarm:bridge] no lens rain behind glass
     compData[8] = P.grain; compData[9] = fl.flash; compData[10] = P.lift; compData[11] = rigTime % 1000;
+    compData[12] = lensWet; compData[13] = P.ca; compData[14] = P.flare; compData[15] = 0;
     device.queue.writeBuffer(compUBO, 0, compData);
     const swapTex = ctx.getCurrentTexture();
     compPass.colorAttachments[0].view = swapTex.createView();
@@ -1534,6 +1766,8 @@ async function main() {
     if (!S.pending) { enc.copyBufferToBuffer(shipProbeOut, 0, shipProbeRead, 0, 64); doShip = true; }
     let doLife = false;
     if (!lifePending) { enc.copyBufferToBuffer(lifeProbeOut, 0, lifeProbeRead, 0, PROBE_N * 4); doLife = true; }
+    let doExpo = false;
+    if (!expoPending && (frameIndex & 7) === 4) { enc.copyBufferToBuffer(expoBuf, 0, expoRead, 0, 16); doExpo = true; }
     let doTs = false;
     if (hasTS && !tsPending && (frameIndex & 7) === 0) {
       enc.resolveQuerySet(tsQuery, 0, 2, tsResolve, 0);
@@ -1574,6 +1808,13 @@ async function main() {
       }, () => { lifePending = false; }));
     }
     if (doTs) { tsPending = true; tsRead.mapAsync(GPUMapMode.READ).then(onTsMapped, onTsFail); }
+    if (doExpo) {
+      expoPending = true;
+      expoRead.mapAsync(GPUMapMode.READ).then(() => {
+        expoState = Array.from(new Float32Array(expoRead.getMappedRange(0, 16)));
+        expoRead.unmap(); expoPending = false;
+      }, () => { expoPending = false; });
+    }
     if (readBuf) saveShot(readBuf, Math.ceil(W * 4 / 256) * 256, true);
     if (photoBuf) downloadPhoto(photoBuf, Math.ceil(W * 4 / 256) * 256);
     return Promise.all(waits);
@@ -1601,20 +1842,25 @@ async function main() {
     state() { return { ship: { ...S, h: null }, cam: { ...cam }, waterH }; },
   };
   const SPEC_KEYS = new Set(['windSpeed', 'windDir', 'fetchKm', 'swellHs', 'swellLength', 'swellDir', 'swellSpread', 'choppy']);
-  window.SIM = { wakeSrc: () => wakeSrc,
+  window.SIM = { rain, wakeSrc: () => wakeSrc,   // [swarm:rain]
     P, orbit,
     set(k, v) { if (P[k] === v) return; P[k] = v; if (SPEC_KEYS.has(k)) needSpectrum = true; if (k === 'haze') needLUT = true; envFull = 2; },
     strike(delay = 0.03, at = null) { P.strikeT = rigTime + delay; strikeAt = at; },
     time: () => rigTime,
+    flashes: (t0, t1) => flashEvents(t0, t1),   // [swarm:sky] lightning events for thunder
     ship: () => S,
     landH: landHeight,
     setCam: (m) => setCamMode(m),
     photo: () => { photoReq = true; },
     sprayN: () => sprayN,
+    splash: (x, y, z, n, up) => spray.splash(x, y, z, n, up),   // [swarm:motion] world-space drop burst
     camMode: () => orbit.mode,
+    exposure: () => ({ adaptedLog2L: expoState[0], targetLog2L: expoState[1], exposure: expoState[2], lensWet }),   // [swarm:camera]
+    EXPO,
     life: () => life,
     fps: () => liveFps,
     capturing: () => capturing,
+    lights: () => lightsStep.info(),   // [swarm:lights] published for rain / ship streams
   };
   import('./sim-ui.js').then((m) => { m.initSimUI(window.SIM, qs); window.READY = true; })
     .catch((e) => { log('sim-ui failed: ' + (e && e.stack || e)); window.READY = true; });

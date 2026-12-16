@@ -2,6 +2,7 @@
 // auto lightning in storms, and the scripted "driven live" reel (?script=reel).
 
 import { FILM } from './rigs.js';
+import { SEAS, fetchSea, mapSea, sunPos } from './live.js';   // [swarm:live] real sea
 
 // Base look (the approved reel grade). Query params still override any of these.
 const BASE = {
@@ -15,8 +16,8 @@ const TELEGRAPH = (v) => v < -0.02 ? 'Astern' : v < 0.03 ? 'Stop' : v < 0.4 ? 'S
 const CTLS = [
   { k: 'throttle', label: 'Throttle', min: -0.3, max: 1, fmt: (v) => `${TELEGRAPH(v)} ${Math.round(Math.abs(v) * 100)}%` },
   { k: 'rudder', label: 'Rudder', min: -35, max: 35, center: true, fmt: (v) => Math.abs(v) < 0.5 ? 'Midships' : `${Math.abs(v).toFixed(0)}° ${v > 0 ? 'stbd' : 'port'}` },
-  { k: 'windSpeed', label: 'Wind', min: 2, max: 28, fmt: (v) => `${v.toFixed(1)} m/s` },
-  { k: 'swellHs', label: 'Swell', min: 0, max: 5, fmt: (v) => `${v.toFixed(1)} m` },
+  { k: 'windSpeed', label: 'Wind', min: 2, max: 30, fmt: (v) => `${v.toFixed(1)} m/s` },
+  { k: 'swellHs', label: 'Swell', min: 0, max: 7, fmt: (v) => `${v.toFixed(1)} m` },
   { k: 'clouds', label: 'Clouds', min: 0.1, max: 0.95, fmt: (v) => `${Math.round(v * 100)}%` },
   { k: 'sunElev', label: 'Sun', min: -12, max: 60, fmt: (v) => v < -4 ? 'Night' : `${Math.round(v)}°` },
 ];
@@ -101,6 +102,11 @@ const CSS = `
   #stats td:first-child { opacity: 0.55; letter-spacing: 0.1em; font-size: 0.66rem; padding-right: 0.9rem; }
   #stats b { font-variant-numeric: tabular-nums; font-weight: 650; }
   #stats .tag { opacity: 0.75; margin-left: 0.4rem; }
+  #stats .cap { display: none; font-size: 0.72rem; margin: -0.25rem 0 0.6rem; letter-spacing: 0.03em; color: #8fd3ff; font-weight: 600; }
+  #seaSel { width: 100%; box-sizing: border-box; margin-bottom: 0.45rem; font-size: 0.78rem; padding: 0.42rem 0.8rem; border-radius: 2rem; cursor: pointer; color: #eef2f6;
+            background: rgba(255,255,255,0.08); border: 1px solid rgba(255,255,255,0.10); font-family: inherit; appearance: none; -webkit-appearance: none; text-align: center; }
+  #seaSel.on { background: rgba(255,255,255,0.9); color: #0b1016; font-weight: 700; }
+  #seaSel option { background: #121a24; color: #eef2f6; }
   #stats .foot { margin-top: 0.55rem; font-size: 0.66rem; opacity: 0.6; letter-spacing: 0.05em; }
   #dock { right: 1.4rem; bottom: 1.4rem; width: min(25rem, 94vw); padding: 0.9rem 1.1rem 1rem; }
   @media (max-width: 700px) { html:not(.reel) #dock { right: 3vw; left: 3vw; width: auto; } }
@@ -173,7 +179,7 @@ export function initSimUI(SIM, qs) {
 
   // ---- stats card ----
   const stats = html(`<div id="stats" class="sim glass">
-    <h1>STORM PASSAGE</h1><div class="sub"><span class="live"></span>LIVE OCEAN SIMULATION · WEBGPU</div>
+    <h1>STORM PASSAGE</h1><div class="sub"><span class="live"></span>LIVE OCEAN SIMULATION · WEBGPU</div><div class="cap" id="seaCap"></div>
     <table>
       <tr><td>WIND</td><td><b id="sWind"></b><span class="tag" id="sBft"></span></td></tr>
       <tr><td>WAVES</td><td><b id="sHs"></b><span class="tag" id="sSwell"></span></td></tr>
@@ -218,7 +224,7 @@ export function initSimUI(SIM, qs) {
   const chipEls = {};
   for (const name of Object.keys(PRESETS)) {
     const c = html(`<div class="chip">${name}</div>`);
-    c.addEventListener('click', () => { tweenTo(PRESETS[name], 1.6); wx.base = { ...PRESETS[name] }; wx.next = SIM.time() + 90 + Math.random() * 90; });
+    c.addEventListener('click', () => { stopReal(); tweenTo(PRESETS[name], 1.6); wx.base = { ...PRESETS[name] }; wx.next = SIM.time() + 90 + Math.random() * 90; });
     dock.querySelector('.chips').appendChild(c); chipEls[name] = c;
   }
   // live weather: gusts always; with Live on, the weather also drifts around the chosen preset every few minutes
@@ -229,11 +235,74 @@ export function initSimUI(SIM, qs) {
     lc.addEventListener('click', () => { wx.live = !wx.live; lc.classList.toggle('on', wx.live); });
     dock.querySelector('.chips').appendChild(lc);
   }
+  // ---- [swarm:live] real sea: actual sea state, wind, cloud, rain, visibility and sun of a real place (Open-Meteo, js/live.js) ----
+  const seaSel = html(`<select id="seaSel" class="fold" title="Show the real sea state and weather of a place, right now (Open-Meteo)"><option value="">Real sea: off</option>${SEAS.map((s) => `<option value="${s.id}">${s.name}</option>`).join('')}</select>`);
+  const seaCap = () => document.getElementById('seaCap');
+  const nowDate = () => (wx.fakeT0 != null ? new Date(wx.fakeT0 + Date.now() - wx.realT0) : new Date());
+  const shortAngle = (from, to) => from + (((to - from) % 360) + 540) % 360 - 180;
+  function setCaption() {
+    const el = seaCap(), R = wx.real; if (!el || wx.capMsg) return;
+    if (!R) { if (!wx.capMsg) el.style.display = 'none'; return; }
+    const age = (Date.now() - R.m.fetched) / 60000;
+    el.textContent = `${R.m.caption} · ${age < 20 ? 'live' : `cached ${Math.round(age)} min`}`; el.style.display = 'block';
+  }
+  function msg(text, ms) { const el = seaCap(); if (!el) return; wx.capMsg = true; el.textContent = text; el.style.display = 'block';
+    setTimeout(() => { wx.capMsg = false; setCaption(); }, ms); }
+  function applyReal(raw, sea, first) {
+    const m = mapSea(raw, sea, nowDate()), tgt = { ...m.target };
+    for (const k of ['windDir', 'swellDir', 'sunAzim']) if (tgt[k] != null) tgt[k] = shortAngle(P[k] ?? 0, tgt[k]);
+    const R = wx.real || (wx.real = { rainNow: P.rain || 0, hazeNow: 0, mistNow: 0, sunT: 0 });
+    R.m = m; R.id = sea.id;
+    if (first) { wx.prevSky = { lat: P.lat, lon: P.lon, skyDate: P.skyDate }; }
+    SIM.set('lat', sea.lat); SIM.set('lon', sea.lon); SIM.set('skyDate', wx.fakeT0 != null ? nowDate().toISOString() : '');   // @sky: real moon and stars for this place
+    SIM.set('visibility', m.visibility);
+    wx.base = { windSpeed: tgt.windSpeed, swellHs: tgt.swellHs ?? P.swellHs, clouds: tgt.clouds, sunElev: tgt.sunElev };
+    tweenTo(tgt, first || wx.fast ? 8 : 60); wx.fast = false;
+    console.log('[live]', sea.name, m.time, 'Hs', m.Hs, JSON.stringify(Object.fromEntries(Object.entries(tgt).map(([k, v]) => [k, +v.toFixed(2)]))),
+      'rain', m.rain.toFixed(2), 'vis', m.visibility, 'hazeX', m.hazeX.toFixed(1), 'gust', m.gustAmp.toFixed(2), 'sun', m.sun.elev.toFixed(1), m.sun.azim.toFixed(0));
+    wx.capMsg = false; setCaption();
+  }
+  async function refreshReal(first) {
+    const sea = wx.real ? SEAS.find((s) => s.id === wx.real.id) : null, id = wx.pending;
+    try { const raw = await fetchSea(sea || SEAS.find((s) => s.id === id)); if (first && wx.pending !== id) return; applyReal(raw, sea || SEAS.find((s) => s.id === id), first); }
+    catch (e) {
+      console.log('[live] fetch failed:', e.message);
+      if (first) { stopReal(); msg('Offline · simulated weather', 5000); }
+      else { if (wx.fast && wx.prevId) { wx.real.id = wx.prevId; seaSel.value = wx.prevId; msg('Offline · keeping ' + wx.real.m.sea.name, 4000); } wx.fast = false; setCaption(); }
+    }
+  }
+  function stopReal() {
+    clearInterval(wx.timer); wx.timer = null; wx.pending = null; seaSel.value = ''; seaSel.classList.remove('on');
+    if (wx.real) { wx.real = null; if (wx.prevSky) { for (const k in wx.prevSky) SIM.set(k, wx.prevSky[k] ?? (k === 'skyDate' ? '' : undefined)); wx.prevSky = null; } SIM.set('visibility', 20000); applyDerived(); }
+    setCaption();
+  }
+  function startReal(id) {
+    if (!id) return stopReal();
+    wx.pending = id; seaSel.classList.add('on'); clearInterval(wx.timer);
+    const first = !wx.real; wx.prevId = wx.real && wx.real.id; wx.fast = !first; seaSel.value = id; msg('Loading ' + SEAS.find((s) => s.id === id).name + '…', 9500);
+    if (wx.real) wx.real.id = id;
+    refreshReal(first);
+    wx.timer = setInterval(() => refreshReal(false), 15 * 60 * 1000);
+  }
+  seaSel.addEventListener('change', () => startReal(seaSel.value));
+  if (!reel) dock.querySelector('.chips').after(seaSel);
+  document.addEventListener('visibilitychange', () => { if (!document.hidden && wx.real && Date.now() - wx.real.m.fetched > 15 * 60 * 1000) refreshReal(false); });
+  window.LIVE = { SEAS, start: startReal, stop: stopReal, state: () => wx.real, setFakeTime: (iso) => { wx.fakeT0 = new Date(iso).getTime(); wx.realT0 = Date.now(); }, sunPos, mapSea };
   function weather(t, dt) {
     // gust factor: a few incommensurate waves plus short lulls, about +-20 % in a breeze
     wx.ph += dt;
     const g = Math.sin(wx.ph * 0.21) * 0.5 + Math.sin(wx.ph * 0.067 + 1.3) * 0.35 + Math.sin(wx.ph * 0.53 + 4.1) * 0.25;
-    P.gust = 1 + 0.17 * g;
+    P.gust = 1 + (wx.real ? wx.real.m.gustAmp : 0.17) * g;
+    if (wx.real) {   // [swarm:live] real sea: ease the derived values (rain, haze), follow the sun, no random drift
+      const R = wx.real, k = Math.min(1, dt / 15);
+      const dR = R.m.rain - R.rainNow, dH = R.m.hazeX - R.hazeNow, dM = R.m.mistX - R.mistNow;
+      if (Math.abs(dR) + Math.abs(dH) + Math.abs(dM) > 1e-3) { R.rainNow += dR * k; R.hazeNow += dH * k; R.mistNow += dM * k; applyDerived(); }
+      if (!tween && t - R.sunT > 20) {
+        R.sunT = t; const s = sunPos(R.m.sea.lat, R.m.sea.lon, nowDate());
+        SIM.set('sunElev', Math.max(-12, Math.min(60, s.elev))); SIM.set('sunAzim', shortAngle(P.sunAzim, s.azim)); setCaption();
+      }
+      return;
+    }
     if (!wx.live || tween || t < wx.next) return;
     const b = wx.base, j = (a) => (Math.random() * 2 - 1) * a;
     const target = {
@@ -271,7 +340,7 @@ export function initSimUI(SIM, qs) {
     ctl[c.k] = { c, row, trk, fill: row.querySelector('.fill'), th: row.querySelector('.th'), val: row.querySelector('.val') };
     const fromX = (x) => { const r = trk.getBoundingClientRect(); return c.min + Math.min(1, Math.max(0, (x - r.left) / r.width)) * (c.max - c.min); };
     trk.addEventListener('pointerdown', (e) => {
-      tween = null; trk.setPointerCapture(e.pointerId); row.classList.add('active'); setCtl(c.k, fromX(e.clientX)); audioOn();
+      if (c.k !== 'throttle' && c.k !== 'rudder') stopReal(); tween = null; trk.setPointerCapture(e.pointerId); row.classList.add('active'); setCtl(c.k, fromX(e.clientX)); audioOn();
       const mv = (ev) => setCtl(c.k, fromX(ev.clientX));
       const up = () => { row.classList.remove('active'); trk.removeEventListener('pointermove', mv); trk.removeEventListener('pointerup', up); };
       trk.addEventListener('pointermove', mv); trk.addEventListener('pointerup', up);
@@ -282,7 +351,7 @@ export function initSimUI(SIM, qs) {
   strikeBtn.addEventListener('pointerdown', () => strikeBtn.classList.add('press'));
   addEventListener('pointerup', () => strikeBtn.classList.remove('press'));
   if (!reel) {
-    const hint = html(`<div id="hint" class="sim">W/S throttle · A/D rudder · Q/E bow thruster · drag to orbit · scroll to zoom · 1-4 views · P photo</div>`);
+    const hint = html(`<div id="hint" class="sim">W/S throttle · A/D rudder · Q/E bow thruster · drag to orbit · scroll to zoom · 1-4 views · V wipers · P photo</div>`);
     document.body.appendChild(hint);
   }
 
@@ -291,19 +360,21 @@ export function initSimUI(SIM, qs) {
     const storm = sstep(0.5, 0.92, P.clouds);
     SIM.set('exposure', BASE.exposure * (1 - 0.38 * storm));
     SIM.set('sat', BASE.sat * (1 - 0.3 * storm));
-    SIM.set('mist', BASE.mist + 7 * storm);
-    SIM.set('haze', BASE.haze + 1.6 * storm);
+    const R = wx.real;   // [swarm:live]
+    SIM.set('mist', BASE.mist + 7 * storm + (R ? R.mistNow : 0));
+    SIM.set('haze', BASE.haze + 1.6 * storm + (R ? R.hazeNow : 0));
     SIM.set('volSun', BASE.volSun * (1 - 0.55 * storm));
     SIM.set('volAmb', BASE.volAmb * (1 - 0.35 * storm));
     SIM.set('warmth', BASE.warmth - 0.12 * storm);
     SIM.set('contrast', BASE.contrast + 0.08 * storm);
     SIM.set('storm', storm);
-    SIM.set('rain', sstep(0.8, 0.94, P.clouds) * sstep(14, 22, P.windSpeed));
+    SIM.set('rain', R ? R.rainNow : sstep(0.8, 0.94, P.clouds) * sstep(14, 22, P.windSpeed));
     // whitecap cover follows the measured law W = 3.84e-6 U^3.41 (Monahan & O'Muircheartaigh)
     const W = (u) => 3.84e-6 * Math.pow(Math.max(u, 0), 3.41);
     SIM.set('foam', Math.min(1.3, Math.max(0.15, BASE.foam + 6 * (W(P.windSpeed) - W(13)))));
   }
   function setCtl(k, v) {
+    if (!ctl[k]) { SIM.set(k, v); return; }   // [swarm:live] keys without a slider (wind/swell direction, fetch, sun azimuth)
     const c = ctl[k].c; v = Math.min(c.max, Math.max(c.min, v));
     if (k === 'throttle' || k === 'rudder') P[k] = v; else SIM.set(k, v);
     if (k === 'clouds' || k === 'windSpeed') applyDerived();
@@ -327,7 +398,7 @@ export function initSimUI(SIM, qs) {
   function doStrike() {
     SIM.strike(0.03);
     strikeBtn.classList.add('press'); setTimeout(() => strikeBtn.classList.remove('press'), 140);
-    thunder();
+    AU.legacyThunder(0, null);
   }
 
   // ---- stats ----
@@ -355,23 +426,38 @@ export function initSimUI(SIM, qs) {
     const fps = SIM.fps();
     $('sGpu').textContent = (fps > 0 && !SIM.capturing() ? `${Math.round(fps)} fps · ` : '') + 'FFT 6 × 256²';
     const name = U < 8 ? 'Calm' : U < 16 ? 'Breeze' : P.clouds < 0.8 ? 'Gale' : 'Storm';
-    for (const n in chipEls) chipEls[n].classList.toggle('on', n === name);
+    for (const n in chipEls) chipEls[n].classList.toggle('on', n === name && !wx.real);   // [swarm:live]
   }
 
-  // ---- live sound (WebAudio, starts on first interaction): real recordings, mixed from the simulation ----
-  let ac = null, master = null, an = null, sndOn = true, noiseBuf = null;
+  // ---- live sound (WebAudio, starts on first interaction): real recordings only, mixed from the simulation ----
+  // Graph: every layer is a crossfaded loop of a real recording -> (own panner) -> one of five buses:
+  //   ext   = weather heard from outside (sea, wind, surf, gulls, rain on water, thunder); lowpassed + ducked in the bridge
+  //   eng   = engine; open outside, a low hum behind glass inside
+  //   hull  = water along the hull, wave slaps, bow slams
+  //   roof / glass = rain on the wheelhouse roof and windows; only heard inside
+  // Bridge camera = inside the wheelhouse; orbit, chase and drone = outside. Panning follows the camera yaw.
+  let ac = null, master = null, an = null, sndOn = true, bus = null, verb = null, inside = -1;
   const bufs = {}, layers = {};
+  const AU = window.__audio = {
+    wiper: { on: false, period: 2.6 },          // @bridge: set AU.wiper.on / period, or expose SIM.bridge.wipers = { on, period }
+    thunder: (d, az) => thunder(d, az),         // distance in m, azimuth (rad, world x-z) of the strike
+    legacyThunder: (d, az) => { if (typeof SIM.flashes !== 'function') thunder(d, az); },   // old direct callers; @sky's SIM.flashes events replace them
+    slam: (k) => slamHit(k),                    // @motion: k 0..1 = how hard the bow came down
+    mix: () => mixLog(),
+  };
   if ($('photo')) $('photo').addEventListener('click', () => window.__togglePhoto());
   const sndBtn = $('snd');
   sndBtn.addEventListener('click', () => {
     sndOn = !sndOn; sndBtn.textContent = sndOn ? '🔊' : '🔇'; audioOn();
     if (master) master.gain.setTargetAtTime(sndOn ? 0.9 : 0, ac.currentTime, 0.1);
   });
+  const clamp = (x, a, b) => Math.max(a, Math.min(b, x));
   // a loop played as overlapping copies with long crossfades, so there is no gap at the join
-  function crossLoop(name) {
+  function crossLoop(name, dest) {
     const out = ac.createGain(); out.gain.value = 0;
-    const rate = ac.createGain(); rate.connect(out); out.connect(master);
-    const L = { out, next: 0, rate: 1, srcs: [] };
+    const pan = ac.createStereoPanner();
+    const rate = ac.createGain(); rate.connect(out); out.connect(pan).connect(dest);
+    const L = { out, pan, next: 0, rate: 1, srcs: [] };
     L.tick = () => {
       const b = bufs[name]; if (!b) return;
       const now = ac.currentTime, X = Math.min(3, b.duration * 0.2);
@@ -394,73 +480,174 @@ export function initSimUI(SIM, qs) {
     const comp = ac.createDynamicsCompressor(); comp.threshold.value = -10; comp.ratio.value = 6;
     master = ac.createGain(); master.gain.value = 0.9; master.connect(comp).connect(ac.destination);
     an = ac.createAnalyser(); an.fftSize = 8192; comp.connect(an);
-    noiseBuf = ac.createBuffer(1, ac.sampleRate * 2, ac.sampleRate);
-    { const d = noiseBuf.getChannelData(0); for (let i = 0; i < d.length; i++) d[i] = Math.random() * 2 - 1; }
-    for (const n of ['sea', 'hullwash', 'wind', 'rain', 'engine', 'gulls', 'surf', 'slam', 'thunder_close', 'thunder_far']) {
+    const filt = (type, f, q = 0.7) => { const b = ac.createBiquadFilter(); b.type = type; b.frequency.value = f; b.Q.value = q; return b; };
+    const mkBus = (f, g = 1) => { const lp = filt('lowpass', f), gain = ac.createGain(); gain.gain.value = g; lp.connect(gain).connect(master); return { lp, g: gain }; };
+    bus = { ext: mkBus(20000), eng: mkBus(9000, 0.8), hull: mkBus(20000), rainHP: filt('highpass', 900, 0.5), howl: filt('bandpass', 1400, 1.6), roof: filt('lowpass', 7000), glassBP: filt('bandpass', 3200, 0.4) };
+    bus.rainHP.connect(bus.ext.lp); bus.howl.connect(bus.ext.lp);
+    bus.roof.connect(master); bus.glassBP.connect(master);
+    verb = { conv: ac.createConvolver(), wet: ac.createGain(), ready: false }; verb.wet.gain.value = 1; verb.conv.connect(verb.wet).connect(bus.ext.lp);
+    for (const n of ['sea', 'hullwash', 'wind', 'rain', 'glass', 'engine', 'gulls', 'surf', 'slam', 'thunder_close', 'thunder_far']) {
       fetch(`assets/sound/${n}.ogg`).then((r) => r.arrayBuffer()).then((a) => ac.decodeAudioData(a)).then((b) => { bufs[n] = b; }).catch(() => {});
     }
-    for (const n of ['sea', 'hullwash', 'wind', 'rain', 'engine', 'gulls', 'surf']) layers[n] = crossLoop(n);
+    layers.sea = crossLoop('sea', bus.ext.lp); layers.wind = crossLoop('wind', bus.ext.lp);
+    layers.howl = crossLoop('wind', bus.howl);            // the same gale recording, pitched up and band-filtered: the wail in the rigging
+    layers.rainOut = crossLoop('rain', bus.rainHP);       // rain hitting water: only the hiss
+    layers.rainRoof = crossLoop('rain', bus.roof);        // rain on the roof (inside only)
+    layers.glass = crossLoop('glass', bus.glassBP);       // rain running on the windows (inside only)
+    layers.gulls = crossLoop('gulls', bus.ext.lp); layers.surf = crossLoop('surf', bus.ext.lp);
+    layers.engine = crossLoop('engine', bus.eng.lp); layers.hullwash = crossLoop('hullwash', bus.hull.lp);
   }
   addEventListener('pointerdown', audioOn, { once: true });
+  function mixLog() {
+    const g = (n) => +(layers[n] ? layers[n].out.gain.value : 0).toFixed(3);
+    const o = { inside, ext: +bus.ext.g.gain.value.toFixed(3), extLP: Math.round(bus.ext.lp.frequency.value), engLP: Math.round(bus.eng.lp.frequency.value) };
+    for (const n in layers) o[n] = g(n);
+    o.pan = { wind: +layers.wind.pan.pan.value.toFixed(2), eng: +layers.engine.pan.pan.value.toFixed(2) };
+    return o;
+  }
   window.__sound = () => {
-    let peak = 0, rms = 0;
-    if (an) { const d = new Float32Array(an.fftSize); an.getFloatTimeDomainData(d); for (const v of d) { peak = Math.max(peak, Math.abs(v)); rms += v * v; } rms = Math.sqrt(rms / d.length); }
+    let peak = 0, rms = 0, lo = -200, hi = -200;
+    if (an) {
+      const d = new Float32Array(an.fftSize); an.getFloatTimeDomainData(d); for (const v of d) { peak = Math.max(peak, Math.abs(v)); rms += v * v; } rms = Math.sqrt(rms / d.length);
+      const f = new Float32Array(an.frequencyBinCount); an.getFloatFrequencyData(f);
+      const bw = ac.sampleRate / an.fftSize, band = (a, b) => { let s = 0; for (let i = Math.floor(a / bw); i < b / bw; i++) s += 10 ** (f[i] / 10); return 10 * Math.log10(s + 1e-12); };
+      lo = band(40, 500); hi = band(2000, 10000);
+    }
     const db = (x) => (20 * Math.log10(x + 1e-9)).toFixed(1);
-    return { state: ac && ac.state, loaded: Object.keys(bufs).length, rmsDb: db(rms), peakDb: db(peak) };
+    return { state: ac && ac.state, loaded: Object.keys(bufs).length, rmsDb: db(rms), peakDb: db(peak), loDb: lo.toFixed(1), hiDb: hi.toFixed(1), mix: bus && mixLog() };
   };
-  function oneShot(name, t, gain, lowpass = 20000, rate = 1) {
+  // impulse response for the open-sea tail of thunder: cut from the real sea recording, with a decaying envelope
+  function buildVerb() {
+    const b = bufs.sea; if (!b || verb.ready) return;
+    const sr = ac.sampleRate, n = Math.floor(sr * 2.6), ir = ac.createBuffer(2, n, sr), src = b.getChannelData(0);
+    for (let c = 0; c < 2; c++) { const d = ir.getChannelData(c), o = Math.floor(sr * (3 + 9 * c)); for (let i = 0; i < n; i++) d[i] = src[(o + i) % src.length] * Math.exp(-3.2 * i / n) * Math.min(1, i / (0.01 * sr)); }
+    verb.conv.buffer = ir; verb.ready = true;
+  }
+  function oneShot(name, t, gain, lowpass = 20000, rate = 1, dest = null, pan = 0, wet = 0) {
     const b = bufs[name]; if (!b) return false;
     const s = ac.createBufferSource(); s.buffer = b; s.playbackRate.value = rate;
     const f = ac.createBiquadFilter(); f.type = 'lowpass'; f.frequency.value = lowpass;
-    const g = ac.createGain(); g.gain.value = gain;
-    s.connect(f).connect(g).connect(master); s.start(t); return true;
+    const g = ac.createGain(), p = ac.createStereoPanner(); g.gain.value = gain; p.pan.value = clamp(pan, -1, 1);
+    s.connect(f).connect(g).connect(p).connect(dest || bus.ext.lp);
+    if (wet > 0 && verb && verb.ready) { const w = ac.createGain(); w.gain.value = wet; g.connect(w).connect(verb.conv); }
+    s.start(t); return true;
   }
-  // thunder: sound travels 343 m/s, so a far strike is heard seconds later, quieter and duller
-  function thunder(dist = 0) {
+  // camera right vector on the x-z plane (cam.yaw: forward = (sin yaw, -cos yaw))
+  let camR = [1, 0], camPos = [0, 0, 0];
+  const panOf = (dx, dz) => clamp(dx * camR[0] + dz * camR[1], -1, 1);
+  // thunder: sound travels 343 m/s, so a far strike is heard seconds later, quieter, duller and more reverberant
+  function thunder(dist = 0, az = null, k = 1, delay = null) {
     if (!ac || !sndOn) return;
-    const t = ac.currentTime + dist / 343, far = 1 / (1 + dist / 1500);
-    const ok = dist < 1200 ? oneShot('thunder_close', t, 1.1 * far + 0.15, 1500 + 18000 * far, 0.95 + Math.random() * 0.1)
-      : oneShot('thunder_far', t, 0.4 + 0.8 * far, 400 + 4000 * far, 0.9 + Math.random() * 0.15);
-    if (ok) return;
-    // fallback while the recordings load: filtered noise
-    const boom = ac.createBufferSource(); boom.buffer = noiseBuf; boom.loop = true;
-    const lp = ac.createBiquadFilter(); lp.type = 'lowpass'; lp.frequency.value = 70 + 70 * far;
-    const gb = ac.createGain(); gb.gain.setValueAtTime(0, t); gb.gain.linearRampToValueAtTime(1.2 * far, t + 0.05 + 0.4 * (1 - far));
-    gb.gain.exponentialRampToValueAtTime(0.001, t + 5.5 + 3 * (1 - far));
-    boom.connect(lp).connect(gb).connect(master); boom.start(t); boom.stop(t + 8.6);
+    dist = Math.max(dist, 30);                       // even a mast strike is ~30 m from the listener: 90 ms after the flash
+    const t = ac.currentTime + (delay === null ? dist / 343 : delay), far = 1 / (1 + dist / 1500);
+    const pan = az === null ? 0 : 0.85 * panOf(Math.cos(az), Math.sin(az));
+    const wet = 0.12 + 0.55 * (1 - far);
+    const ok = dist < 1200 ? oneShot('thunder_close', t, k * (1.1 * far + 0.15), 1500 + 18000 * far, 0.95 + Math.random() * 0.1, null, pan, wet)
+      : oneShot('thunder_far', t, k * (0.4 + 0.8 * far), 400 + 4000 * far, 0.9 + Math.random() * 0.15, null, pan, wet);
+    AU.last = { dist, delay: +(t - ac.currentTime).toFixed(2), gain: +(k * (dist < 1200 ? 1.1 * far + 0.15 : 0.4 + 0.8 * far)).toFixed(2), pan: +pan.toFixed(2), ok };
+    // until the recordings have loaded there is simply no thunder (no synthetic fallback: the sound is real recordings only)
+    void ok;
   }
-  let slamT = 0, surfT = 0, surfG = 0;
+  let lastStroke = 0, lastAge = 9, lastFlash = 0, lastSlam = 0, slamT = 0, surfT = 0, surfG = 0, surfAng = 0, mixT = 0, slapT = 0, wipeT = 0, wipeDir = 1, near = 1;
+  function slamHit(k) {
+    if (!ac || !sndOn) return;
+    const t = ac.currentTime; if (t - slamT < 1.6) return; slamT = t;
+    oneShot('slam', t, clamp(k, 0.05, 1.2) * (0.3 + 0.7 * near), 2500 + 6000 * near, 0.9 + Math.random() * 0.2, bus.hull.lp, 0);
+  }
+  // one sweep of a wiper across wet glass: a short band-passed burst of the real rain-on-glass recording
+  function wiperSweep(t, rain) {
+    const b = bufs.glass; if (!b) return;
+    const s = ac.createBufferSource(); s.buffer = b; const f = ac.createBiquadFilter(); f.type = 'bandpass'; f.frequency.value = 1800 + 900 * Math.random(); f.Q.value = 0.9;
+    const g = ac.createGain(), p = ac.createStereoPanner(); p.pan.value = 0.25 * wipeDir;
+    const a = 0.25 + 0.5 * rain; g.gain.setValueAtTime(0, t); g.gain.linearRampToValueAtTime(a, t + 0.12); g.gain.linearRampToValueAtTime(0, t + 0.5);
+    s.connect(f).connect(g).connect(p).connect(master); s.start(t, Math.random() * (b.duration - 1)); s.stop(t + 0.55);
+  }
+  // a sheet of spray hitting the windows: a heavier burst of the same rain-on-glass recording
+  function glassSplash(t, amp) {
+    const b = bufs.glass; if (!b) return;
+    const s = ac.createBufferSource(); s.buffer = b; const f = ac.createBiquadFilter(); f.type = 'bandpass'; f.frequency.value = 1400; f.Q.value = 0.5;
+    const g = ac.createGain(); g.gain.setValueAtTime(0, t); g.gain.linearRampToValueAtTime(0.5 + 0.8 * amp, t + 0.04); g.gain.exponentialRampToValueAtTime(0.01, t + 0.9);
+    s.connect(f).connect(g).connect(master); s.start(t, Math.random() * (b.duration - 1)); s.stop(t + 1);
+  }
   function updateSound() {
     if (!ac) return;
-    const t = ac.currentTime, W = P.windSpeed * (P.gust || 1), w = Math.max(0, (W - 2) / 22), sh = SIM.ship();
-    // how close the listener is to the ship (bridge = on board)
-    const near = SIM.camMode() === 'bridge' ? 1 : 1 / (1 + Math.max(0, (SIM.orbit.dist || 100) - 30) / 90);
+    const t = ac.currentTime, W = P.windSpeed * (P.gust || 1), w = clamp((W - 2) / 22, 0, 1.05), sh = SIM.ship();
+    const bridge = SIM.camMode() === 'bridge', rain = P.rain || 0;
+    if (!verb.ready && bufs.sea) buildVerb();
+    for (const n in layers) layers[n].tick();
+    // camera, 10 Hz: listener position, yaw -> pan vectors, and how far the ship is
+    if (t - mixT > 0.1) {
+      mixT = t;
+      const c = (window.CAP && window.CAP.state().cam) || { yaw: 0, x: sh.x, y: 5, z: sh.z }; camR = [Math.cos(c.yaw), Math.sin(c.yaw)]; camPos = [c.x, c.y, c.z];
+      const d = bridge ? 0 : Math.hypot(c.x - sh.x, c.y, c.z - sh.z);
+      near = bridge ? 1 : 1 / (1 + Math.max(0, d - 30) / 90);
+      const ins = bridge ? 1 : 0, T = 0.3;
+      if (ins !== inside) {   // door shut: exterior lowpassed and ducked; engine becomes a low hum behind the bulkhead
+        inside = ins;
+        bus.ext.lp.frequency.setTargetAtTime(ins ? 650 : 20000, t, T); bus.ext.g.gain.setTargetAtTime(ins ? 0.5 : 1, t, T);
+        bus.hull.lp.frequency.setTargetAtTime(ins ? 1100 : 20000, t, T); bus.hull.g.gain.setTargetAtTime(ins ? 0.6 : 1, t, T);
+      }
+      bus.eng.lp.frequency.setTargetAtTime(ins ? 420 : 2500 + 9000 * Math.abs(P.throttle), t, 0.5);
+      // direction: wind comes from where the waves go away from; swell from its own heading; surf from the shore; engine from the ship
+      const wd = P.windDir * Math.PI / 180, sd = (P.swellDir || P.windDir) * Math.PI / 180;
+      const pw = -panOf(Math.cos(wd), Math.sin(wd)) * 0.55, ps = -panOf(Math.cos(sd), Math.sin(sd)) * 0.35;
+      const pe = bridge ? 0 : (() => { const dx = sh.x - c.x, dz = sh.z - c.z, h = Math.hypot(dx, dz); return h < 4 ? 0 : 0.7 * panOf(dx / h, dz / h); })();
+      const pan = (n, v) => layers[n] && layers[n].pan.pan.setTargetAtTime(clamp(v, -1, 1), t, 0.3);
+      pan('wind', pw); pan('howl', pw * 1.2); pan('sea', ps); pan('rainOut', 0); pan('surf', 0.8 * panOf(Math.cos(surfAng), Math.sin(surfAng)));
+      pan('engine', pe); pan('hullwash', pe * 0.6);
+    }
     const sp = Math.min(1, Math.abs(P.shipSpeed) / 8), thr = Math.abs(P.throttle);
     const day = 1 - Math.min(1, Math.max(0, (-1 - P.sunElev) / 6));
-    for (const n in layers) layers[n].tick();
+    const hi = 1 / (1 + Math.max(0, camPos[1] - 10) / 250);              // a drone up high hears less of the surface
     const set = (n, g) => layers[n] && layers[n].out.gain.setTargetAtTime(g, t, 0.4);
-    set('sea', 0.35 + 0.35 * w + 0.06 * P.swellHs);
-    set('wind', 0.03 + 0.9 * w * w);
-    set('rain', 0.9 * (P.rain || 0));
+    set('sea', (0.35 + 0.35 * w + 0.06 * P.swellHs) * hi);
+    set('wind', (0.03 + 0.8 * w * w) * (0.6 + 0.4 * hi));
+    set('howl', 0.65 * w * w * w * (0.5 + 0.5 * (P.gust || 1) / 1.17));  // appears at gale force, louder in the gusts
+    set('rainOut', 0.9 * rain * (bridge ? 1 : 0.5 + 0.5 * near));
+    set('rainRoof', bridge ? 0.85 * rain : 0);
+    set('glass', bridge ? 0.55 * Math.pow(rain, 0.7) : 0);
     set('hullwash', (0.05 + 0.75 * sp) * near);
-    set('engine', (0.12 + 0.45 * thr) * near * (SIM.camMode() === 'bridge' ? 0.6 : 1));
-    set('gulls', 0.32 * day * (1 - (P.storm || 0)) * (0.6 + 0.4 * near));
-    if (layers.wind) layers.wind.setRate(0.9 + 0.2 * ((P.gust || 1) - 0.8));
-    if (layers.engine) layers.engine.setRate(0.85 + 0.35 * thr);
+    set('engine', (0.12 + 0.45 * thr) * near * (bridge ? 0.9 : 1));
+    set('gulls', 0.32 * day * (1 - (P.storm || 0)) * (0.6 + 0.4 * near) * hi);
+    if (layers.wind) layers.wind.setRate(0.85 + 0.2 * ((P.gust || 1) - 0.8));
+    if (layers.howl) { layers.howl.setRate(1.25 + 0.35 * ((P.gust || 1) - 0.8)); bus.howl.frequency.setTargetAtTime(900 + 1500 * w, t, 0.5); }
+    if (layers.engine) layers.engine.setRate(0.8 + 0.4 * thr);
     if (layers.hullwash) layers.hullwash.setRate(0.85 + 0.3 * sp);
     // surf grows as the ship nears a shore (checked twice a second)
     if (t - surfT > 0.5) {
       surfT = t; surfG = 0;
       for (const [r, g] of [[200, 0.7], [500, 0.4], [1100, 0.18]]) {
         let hit = false;
-        for (let k = 0; k < 8 && !hit; k++) hit = SIM.landH(sh.x + Math.cos(k * 0.785) * r, sh.z + Math.sin(k * 0.785) * r) > 0;
+        for (let k = 0; k < 8 && !hit; k++) { hit = SIM.landH(sh.x + Math.cos(k * 0.785) * r, sh.z + Math.sin(k * 0.785) * r) > 0; if (hit) surfAng = k * 0.785; }
         if (hit) { surfG = g; break; }
       }
     }
     set('surf', surfG);
-    // bow slam: the stem plunging hard into a sea
-    const bowV = sh.vh + sh.vp * 25;
-    if (bowV < -2.6 && t - slamT > 1.6) { slamT = t; oneShot('slam', t, Math.min(1.2, (-bowV - 2) * 0.4) * (0.3 + 0.7 * near), 2500 + 6000 * near, 0.9 + Math.random() * 0.2); }
+    // bow slam: the stem plunging hard into a sea (or @motion calls __audio.slam)
+    if ('slamT' in sh) { if (sh.slamT !== lastSlam) { lastSlam = sh.slamT; if (sh.slamT > 0) slamHit(0.8 * (sh.slamI || 0.6)); } }   // @motion's slam event
+    else { const bowV = sh.vh + sh.vp * 25; if (bowV < -2.6) slamHit(Math.min(1.2, (-bowV - 2) * 0.4)); }
+    // lightning events from @sky: thunder follows each flash after dist / 343 s
+    if (typeof SIM.flashes === 'function') {
+      const now = SIM.time();
+      if (lastFlash > now) lastFlash = now;
+      for (const f of SIM.flashes(lastFlash, now)) thunder(f.dist, f.az * Math.PI / 180, f.kind === 'ic' ? 0.55 : 1, Math.max(0, f.dist / 343 - (now - f.t)));
+      lastFlash = now;
+    }
+    // wave slaps against the hull, more often and harder in a bigger sea
+    if (t > slapT && near > 0.15) {
+      const hs = Math.hypot(0.0213 * W * W / 9.81 * 0.3, P.swellHs);
+      slapT = t + (0.5 + Math.random() * 2.2) / (0.4 + 0.6 * clamp(hs, 0, 5));
+      oneShot('slam', t, (0.04 + 0.05 * hs) * near * Math.random(), 1600 + 800 * Math.random(), 1.35 + 0.5 * Math.random(), bus.hull.lp, (Math.random() - 0.5) * 0.8);
+    }
+    // wipers (bridge only): the state comes from the bridge stream
+    const G = window.GLASS;
+    if (G && typeof G.phase === 'number') {      // @bridge: a blade stroke = phase crossing 0 / 0.5; a spray hit = sheetAge reset
+      const stroke = Math.floor(G.phase * 2);
+      if (bridge && G.wipers && stroke !== lastStroke && rain > 0.02) { wiperSweep(t, rain); wipeDir = -wipeDir; }
+      lastStroke = stroke;
+      if (bridge && G.sheetAge < lastAge) glassSplash(t, G.sheetAmp || 0.5);
+      lastAge = G.sheetAge;
+    } else if (bridge && AU.wiper.on && rain > 0.02 && t > wipeT) { wiperSweep(t, rain); wipeDir = -wipeDir; wipeT = t + (AU.wiper.period || 2.6) / 2; }
   }
 
   // ---- helm keys (live) ----
@@ -503,7 +690,7 @@ export function initSimUI(SIM, qs) {
       else {
         const S = SIM.ship(), a = Math.random() * Math.PI * 2, d = 800 + Math.random() * 5200;
         SIM.strike(0.03, [S.x + Math.cos(a) * d, S.z + Math.sin(a) * d]);
-        thunder(d);
+        AU.legacyThunder(d, a);
       }
       nextAuto = t + 5 + Math.random() * 8;
     }
@@ -533,6 +720,10 @@ export function initSimUI(SIM, qs) {
     if (scripted || t - lastStats > 0.12 || t < lastStats) { updateStats(); lastStats = t; }
     updateSound();
   };
+  if (qs.get('sea') && !film && !reel && !scripted) {   // [swarm:live] ?sea=north-sea (&seaTime=ISO for a fixed test time)
+    if (qs.get('seaTime')) window.LIVE.setFakeTime(qs.get('seaTime'));
+    startReal(qs.get('sea'));
+  }
   if (film) {
     // start the shot already under way in its weather
     for (const k in film.wx) setCtl(k, film.wx[k]);

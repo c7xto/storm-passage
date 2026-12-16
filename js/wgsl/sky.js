@@ -521,3 +521,292 @@ fn main(@builtin(local_invocation_index) k: u32) {
   }
 }
 `;
+
+// ======================================================================================
+// Night sky and storm sky extras (sky background pass only)
+// ======================================================================================
+// Low-precision ephemeris (Meeus, "Astronomical Algorithms", ch. 21/25/47 truncated; ~0.1 deg for
+// the moon, which is far below a pixel of its 0.5 deg disc at our sizes).
+const RAD = Math.PI / 180;
+const norm3 = (v) => { const l = Math.hypot(v[0], v[1], v[2]) || 1; return [v[0] / l, v[1] / l, v[2] / l]; };
+const radec = (a, d) => [Math.cos(d) * Math.cos(a), Math.cos(d) * Math.sin(a), Math.sin(d)];
+function eclToEq(lam, bet, eps) {
+  const x = Math.cos(bet) * Math.cos(lam), y = Math.cos(bet) * Math.sin(lam), z = Math.sin(bet);
+  return [x, y * Math.cos(eps) - z * Math.sin(eps), y * Math.sin(eps) + z * Math.cos(eps)];
+}
+function sunMoonEq(jd) {
+  const d = jd - 2451545.0;
+  const eps = (23.439 - 4e-7 * d) * RAD;
+  const g = (357.528 + 0.9856003 * d) * RAD;
+  const L = (280.460 + 0.9856474 * d) * RAD;
+  const sun = eclToEq(L + (1.915 * Math.sin(g) + 0.020 * Math.sin(2 * g)) * RAD, 0, eps);
+  const Lm = (218.316 + 13.176396 * d) * RAD, Mm = (134.963 + 13.064993 * d) * RAD;
+  const Fm = (93.272 + 13.229350 * d) * RAD, D = (297.850 + 12.190749 * d) * RAD;
+  const lam = Lm + (6.289 * Math.sin(Mm) + 1.274 * Math.sin(2 * D - Mm) + 0.658 * Math.sin(2 * D)
+    + 0.214 * Math.sin(2 * Mm) - 0.186 * Math.sin(g) - 0.114 * Math.sin(2 * Fm)) * RAD;
+  const bet = (5.128 * Math.sin(Fm) + 0.281 * Math.sin(Mm + Fm) + 0.278 * Math.sin(Mm - Fm) + 0.173 * Math.sin(2 * D - Fm)) * RAD;
+  const dist = 385001 - 20905 * Math.cos(Mm);   // km
+  return { sun, moon: eclToEq(lam, bet, eps), dist, d };
+}
+// equatorial (of date) vector -> local east, up, north
+function eqToENU(v, lst, lat) {
+  const cl = Math.cos(lst), sl = Math.sin(lst), cp = Math.cos(lat), sp = Math.sin(lat);
+  const c = v[0] * cl + v[1] * sl;
+  return [-v[0] * sl + v[1] * cl, cp * c + sp * v[2], -sp * c + cp * v[2]];
+}
+// J2000 -> mean equator of date (IAU 1976 precession)
+function precess(v, d) {
+  const T = d / 36525, as = RAD / 3600;
+  const ze = (2306.2181 * T + 0.30188 * T * T) * as, z = (2306.2181 * T + 1.09468 * T * T) * as, th = (2004.3109 * T - 0.42665 * T * T) * as;
+  const a0 = Math.atan2(v[1], v[0]), d0 = Math.asin(Math.max(-1, Math.min(1, v[2])));
+  const A = Math.cos(d0) * Math.sin(a0 + ze);
+  const B = Math.cos(th) * Math.cos(d0) * Math.cos(a0 + ze) - Math.sin(th) * Math.sin(d0);
+  const C = Math.sin(th) * Math.cos(d0) * Math.cos(a0 + ze) + Math.cos(th) * Math.sin(d0);
+  return radec(Math.atan2(A, B) + z, Math.asin(Math.max(-1, Math.min(1, C))));
+}
+function skyAt(ms, latD, lonD) {
+  const jd = ms / 86400000 + 2440587.5;
+  const e = sunMoonEq(jd);
+  const lst = ((280.46061837 + 360.98564736629 * e.d) * RAD) + lonD * RAD, lat = latD * RAD;
+  const sun = eqToENU(e.sun, lst, lat);
+  let moon = eqToENU(e.moon, lst, lat);
+  // topocentric: the moon's parallax lowers it by up to ~1 deg
+  const par = Math.asin(6378 / e.dist);
+  const alt = Math.asin(moon[1]) - par * Math.sqrt(Math.max(0, 1 - moon[1] * moon[1]));
+  const h = Math.hypot(moon[0], moon[2]) || 1;
+  moon = [moon[0] / h * Math.cos(alt), Math.sin(alt), moon[2] / h * Math.cos(alt)];
+  return { sun, moon, e, lst, lat };
+}
+// Sky state for a date and place. 'YYYY-MM-DD' (or '' = today): the darkest-sky hour of that night
+// with the moon highest; a full ISO time is used as it is.
+export function skyEphemeris(dateStr, latD, lonD) {
+  let ms;
+  if (dateStr && dateStr.length > 10) ms = Date.parse(dateStr);
+  else {
+    const day = dateStr ? Date.parse(dateStr + 'T12:00:00Z') : Date.now();
+    const base = Math.floor(day / 86400000) * 86400000 + 12 * 3600000 - lonD / 15 * 3600000;   // local noon
+    let best = -1e9, bestMs = base + 12 * 3600000, minSun = 1e9, minMs = bestMs;
+    for (let m = 3 * 60; m <= 21 * 60; m += 10) {
+      const t = base + m * 60000, s = skyAt(t, latD, lonD);
+      if (s.sun[1] < minSun) { minSun = s.sun[1]; minMs = t; }
+      if (s.sun[1] < Math.sin(-12 * RAD) && s.moon[1] > best) { best = s.moon[1]; bestMs = t; }
+    }
+    ms = best > Math.sin(3 * RAD) ? bestMs : minMs;
+  }
+  const s = skyAt(ms, latD, lonD);
+  // J2000 basis -> ENU (precession + Earth rotation + latitude)
+  const cols = [[1, 0, 0], [0, 1, 0], [0, 0, 1]].map((b) => eqToENU(precess(b, s.e.d), s.lst, s.lat));
+  const toENU = (v) => [0, 1, 2].map((r) => cols[0][r] * v[0] + cols[1][r] * v[1] + cols[2][r] * v[2]);
+  const cosPsi = s.sun[0] * s.moon[0] + s.sun[1] * s.moon[1] + s.sun[2] * s.moon[2];
+  const psi = Math.acos(Math.max(-1, Math.min(1, cosPsi)));
+  const phaseAng = Math.atan2(149.6e6 * Math.sin(psi), s.e.dist - 149.6e6 * Math.cos(psi));   // sun-moon-earth angle
+  const iD = Math.abs(phaseAng) / RAD;
+  return {
+    ms, cols, sun: s.sun, moon: s.moon, poleENU: eqToENU([0, 0, 1], s.lst, s.lat),
+    ngp: toENU(radec(192.85948 * RAD, 27.12825 * RAD)), gc: toENU(radec(266.40500 * RAD, -28.93617 * RAD)),
+    frac: (1 + Math.cos(phaseAng)) / 2,                                  // illuminated fraction
+    rel: Math.pow(10, -0.4 * (0.026 * iD + 4e-9 * iD ** 4)),               // brightness / full moon
+    angR: Math.asin(1737.4 / s.e.dist),
+  };
+}
+// ENU -> scene (x east, y up, -z north) after turning the sky by dAz (rad, clockwise from north)
+export function enuToScene(v, dAz) {
+  const c = Math.cos(dAz), s = Math.sin(dAz);
+  const e = v[0] * c + v[2] * s, n = v[2] * c - v[0] * s;
+  return [e, v[1], -n];
+}
+
+// Star buffers from assets/sky/stars.bin: stars (2 vec4 per star: J2000 dir + flux, linear rgb)
+// and a cube-face cell index (each star listed in every cell its glow can reach).
+export const STAR_G = 20;
+export function buildStars(buf) {
+  const dv = new DataView(buf), n = Math.floor(buf.byteLength / 6);
+  const stars = new Float32Array(Math.max(n, 1) * 8);
+  const lists = Array.from({ length: 6 * STAR_G * STAR_G }, () => []);
+  const M = 0.012;
+  for (let i = 0; i < n; i++) {
+    const ra = dv.getUint16(i * 6, true) / 65536 * 2 * Math.PI, dec = dv.getInt16(i * 6 + 2, true) / 32767 * Math.PI / 2;
+    const mag = dv.getUint8(i * 6 + 4) / 25 - 2, bv = dv.getInt8(i * 6 + 5) / 50;
+    const v = radec(ra, dec);
+    // B-V -> temperature (Ballesteros 2012) -> blackbody colour (Helland fit), eye-desaturated
+    const T = 4600 * (1 / (0.92 * bv + 1.7) + 1 / (0.92 * bv + 0.62)) / 100;
+    const r = T <= 66 ? 255 : 329.7 * Math.pow(T - 60, -0.1332);
+    const g = T <= 66 ? 99.47 * Math.log(T) - 161.1 : 288.1 * Math.pow(T - 60, -0.0755);
+    const b = T >= 66 ? 255 : T <= 19 ? 0 : 138.5 * Math.log(T - 10) - 305.0;
+    let c = [r, g, b].map((x) => Math.pow(Math.min(255, Math.max(0, x)) / 255, 2.2));
+    const lum = 0.2126 * c[0] + 0.7152 * c[1] + 0.0722 * c[2];
+    c = c.map((x) => (x / lum) * 0.65 + 0.35);
+    stars.set([v[0], v[1], v[2], Math.pow(10, -0.4 * mag), c[0], c[1], c[2], 0], i * 8);
+    for (let f = 0; f < 6; f++) {
+      const ax = f >> 1, sg = f & 1 ? -1 : 1, m = v[ax] * sg;
+      if (m <= 0.3) continue;
+      const u = v[(ax + 1) % 3] / m, w = v[(ax + 2) % 3] / m;
+      const i0 = Math.max(0, Math.floor((u - M + 1) / 2 * STAR_G)), i1 = Math.min(STAR_G - 1, Math.floor((u + M + 1) / 2 * STAR_G));
+      const j0 = Math.max(0, Math.floor((w - M + 1) / 2 * STAR_G)), j1 = Math.min(STAR_G - 1, Math.floor((w + M + 1) / 2 * STAR_G));
+      if (i0 > STAR_G - 1 || j0 > STAR_G - 1 || i1 < 0 || j1 < 0) continue;
+      for (let j = j0; j <= j1; j++) for (let k = i0; k <= i1; k++) lists[(f * STAR_G + j) * STAR_G + k].push(i);
+    }
+  }
+  const nc = lists.length, total = lists.reduce((a, l) => a + l.length, 0);
+  const cells = new Uint32Array(nc + 1 + Math.max(total, 1));
+  let o = nc + 1;
+  for (let c = 0; c < nc; c++) { cells[c] = o; for (const i of lists[c]) cells[o++] = i; }
+  cells[nc] = o;
+  return { stars, cells };
+}
+
+// WGSL for the sky background pass (bindings 4-7 of that pass).
+export const SKY_NIGHT_WGSL = /* wgsl */ `
+struct SkyX {
+  r0: vec4f, r1: vec4f, r2: vec4f,  // rows of J2000 -> scene; w: star gain, time, Milky Way gain
+  moon: vec4f,     // scene dir, w = radiance of the fully lit disc
+  sunT: vec4f,     // true sun dir (scene), w = earthshine
+  galX: vec4f,     // galactic centre dir (scene), w = 1 when the moon replaces the sun
+  galZ: vec4f,     // north galactic pole (scene), w = airglow
+  mNorth: vec4f,   // lunar north on the sky (scene), w = moon angular radius
+  fl: array<vec4f, 4>,   // flashes: azimuth, elevation, half-width az, half-width el (rad)
+  flI: vec4f,            // flash intensities
+  storm: vec4f,          // rain shafts, scud, base mottling, -
+};
+@group(0) @binding(4) var<uniform> SX: SkyX;
+@group(0) @binding(5) var<storage, read> starBuf: array<vec4f>;
+@group(0) @binding(6) var<storage, read> starCells: array<u32>;
+@group(0) @binding(7) var moonTex: texture_2d<f32>;
+const STAR_G: f32 = ${STAR_G}.0;
+
+fn hash11(x: f32) -> f32 { return fract(sin(x * 91.3458) * 47453.5453); }
+// catalogue stars: point spread of ~1.4 px, extinction and reddening from the transmittance LUT,
+// scintillation growing towards the horizon
+fn starField(dir: vec3f, pixAng: f32) -> vec3f {
+  let e = SX.r0.xyz * dir.x + SX.r1.xyz * dir.y + SX.r2.xyz * dir.z;
+  let a = abs(e);
+  var f = 0u; var u = 0.0; var w = 0.0;
+  if (a.x >= a.y && a.x >= a.z) { f = select(1u, 0u, e.x > 0.0); u = e.y / a.x; w = e.z / a.x; }
+  else if (a.y >= a.z) { f = select(3u, 2u, e.y > 0.0); u = e.z / a.y; w = e.x / a.y; }
+  else { f = select(5u, 4u, e.z > 0.0); u = e.x / a.z; w = e.y / a.z; }
+  let ci = min(vec2u(clamp((vec2f(u, w) + 1.0) * 0.5 * STAR_G, vec2f(0.0), vec2f(STAR_G - 1.0))), vec2u(u32(STAR_G) - 1u));
+  let c = (f * u32(STAR_G) + ci.y) * u32(STAR_G) + ci.x;
+  let i0 = starCells[c];
+  let i1 = min(starCells[c + 1u], i0 + 32u);
+  let sig = max(pixAng * 0.6, 1e-5);
+  let k = 0.5 / (sig * sig);
+  let norm = 1.0 / (2.0 * PI * sig * sig);
+  let air = 1.0 - smoothstep(0.0, 0.5, dir.y);
+  var acc = vec3f(0.0);
+  for (var i = i0; i < i1; i++) {
+    let id = starCells[i];
+    let s = starBuf[id * 2u];
+    let d2 = 2.0 * max(1.0 - dot(e, s.xyz), 0.0);
+    if (d2 < 30.0 * sig * sig) {
+      let h = f32(id);
+      let tw = 1.0 + (0.12 + 0.55 * air * air) * sin(SX.r1.w * (7.0 + 13.0 * hash11(h)) + 6.283 * hash11(h + 3.1));
+      acc += starBuf[id * 2u + 1u].rgb * (s.w * exp(-d2 * k) * tw);
+    }
+  }
+  return acc * norm * SX.r0.w;
+}
+// Milky Way: an exponential disc in galactic latitude, brighter and thicker towards the centre,
+// with clumpy star clouds and dark dust lanes (Great Rift) near the plane
+fn milkyWay(dir: vec3f) -> vec3f {
+  let gz = SX.galZ.xyz;
+  let gx = normalize(SX.galX.xyz - gz * dot(SX.galX.xyz, gz));
+  let gy = cross(gz, gx);
+  let g = vec3f(dot(dir, gx), dot(dir, gy), dot(dir, gz));
+  let b = asin(clamp(g.z, -1.0, 1.0));
+  let cl = g.x / max(length(g.xy), 1e-4);          // cos(l)
+  let hl = 0.5 + 0.5 * cl;                         // 1 at the centre, 0 at the anticentre
+  let wid = 0.07 + 0.09 * hl * hl;
+  let bulge = exp(-(b * b + (1.0 - cl) * 2.0) / 0.03) * 1.5;
+  let n = vnoise3(g * 9.0) * 0.5 + vnoise3(g * 23.0) * 0.3 + vnoise3(g * 61.0) * 0.2;
+  var I = (0.25 + 0.75 * hl * hl) * exp(-abs(b) / wid) * (0.55 + 0.9 * n) + bulge;
+  let dn = vnoise3(g * 14.0 + vec3f(3.0)) * 0.6 + vnoise3(g * 37.0) * 0.4;
+  let rift = smoothstep(0.35, 0.9, cl + 0.3 * g.y) * exp(-pow((b + 0.02) / 0.05, 2.0));
+  I *= 1.0 - 0.85 * smoothstep(0.4, 0.75, dn) * max(rift, exp(-pow(b / 0.025, 2.0)) * 0.5);
+  return mix(vec3f(0.80, 0.85, 1.0), vec3f(1.0, 0.92, 0.78), hl) * I * SX.r2.w;
+}
+// the moon: real albedo map, Lommel-Seeliger shading lit by the true sun, earthshine on the dark side
+fn moonDisk(dir: vec3f, pixAng: f32) -> vec3f {
+  let md = SX.moon.xyz;
+  let R = SX.mNorth.w;
+  let c = dot(dir, md);
+  let ang = sqrt(max(2.0 * (1.0 - c), 0.0));
+  let pix = pixAng * 0.75;
+  let edge = 1.0 - smoothstep(R - pix, R + pix, ang);
+  if (edge <= 0.0 || c < 0.0) { return vec3f(0.0); }
+  let up = normalize(SX.mNorth.xyz - md * dot(SX.mNorth.xyz, md));
+  let rt = cross(md, up);
+  let o = vec2f(dot(dir, rt), dot(dir, up)) / R;
+  let r2 = min(dot(o, o), 0.999);
+  let z = sqrt(1.0 - r2);
+  let n = rt * o.x + up * o.y - md * z;          // surface normal (towards us = -md)
+  let lon = atan2(o.x, z);
+  let lat = asin(clamp(o.y, -1.0, 1.0));
+  let alb = textureSampleLevel(moonTex, sampC, vec2f(0.5 + lon / (2.0 * PI), 0.5 - lat / PI), 0.0).r;
+  let mu0 = max(dot(n, SX.sunT.xyz), 0.0);
+  let ls = 2.0 * mu0 / (mu0 + z + 1e-4);
+  let shade = ls * smoothstep(0.0, 0.04, mu0) + SX.sunT.w;
+  return vec3f(1.0, 0.96, 0.9) * SX.moon.w * alb * 1.9 * shade * edge * sampleTrans(camR(), max(dir.y, -0.01));
+}
+// soft aureole / corona round the moon: forward scattering in thin cloud and haze
+fn moonGlow(dir: vec3f, thin: f32) -> vec3f {
+  let ang = acos(clamp(dot(dir, SX.moon.xyz), -1.0, 1.0));
+  let R = SX.mNorth.w;
+  let I = exp(-ang / (R * 4.0)) * 0.05 + exp(-ang / 0.06) * 0.012;
+  return vec3f(0.95, 0.95, 1.0) * SX.moon.w * 0.6 * I * (0.25 + 3.0 * thin);
+}
+// in-cloud and cloud-to-cloud lightning: broad glows behind / inside the cloud deck
+fn flashGlow(dir: vec3f) -> f32 {
+  let az = atan2(dir.x, -dir.z);
+  let el = asin(clamp(dir.y, -1.0, 1.0));
+  var g = 0.0;
+  for (var i = 0; i < 4; i++) {
+    let p = SX.fl[i];
+    if (SX.flI[i] > 0.0) {
+      var da = az - p.x;
+      da = da - 6.2831853 * round(da / 6.2831853);
+      let q = vec2f(da / p.z, (el - p.y) / p.w);
+      g += SX.flI[i] * exp(-dot(q, q));
+    }
+  }
+  return g;
+}
+fn fbm2(p: vec2f, oct: i32) -> f32 {
+  var s = 0.0; var a = 0.5; var q = p;
+  for (var i = 0; i < oct; i++) { s += a * gnoise(q); q = CLOUD_ROT * q * 2.07 + vec2f(5.3, 1.7); a *= 0.5; }
+  return s;
+}
+// distant rain shafts and curtains hanging from the cloud base towards the horizon
+fn rainShafts(dir: vec3f) -> f32 {
+  if (SX.storm.x <= 0.0 || dir.y > 0.14 || dir.y < -0.02) { return 0.0; }
+  let az = atan2(dir.x, -dir.z);
+  let cs = vec2f(cos(az), sin(az));
+  let t = F.camPos.w;
+  let shaft = fbm2(cs * 3.2 + vec2f(t * 0.004, 0.0), 3);
+  let s = smoothstep(-0.02, 0.22, shaft);
+  // each shaft at its own distance: top = cloud base seen at that distance
+  let dist = 9.0 + 14.0 * (0.5 + 0.5 * gnoise(cs * 1.7 + vec2f(11.0, 4.0)));
+  let top = atan2(F.vcl.y, dist);
+  let el = max(dir.y, 0.0);
+  let v = el / top;
+  // slanted fall streaks, wind shear leans the lower part
+  let streak = 0.65 + 0.35 * gnoise(vec2f(az * 260.0 + v * 2.5, v * 1.5));
+  // virga: some shafts evaporate before reaching the sea
+  let virga = smoothstep(0.1, 0.5, gnoise(cs * 2.3 + vec2f(2.0, 7.0)));
+  let bottom = mix(-0.2, 0.55, virga);
+  let vert = smoothstep(1.05, 0.7, v) * smoothstep(bottom, bottom + 0.35, v);
+  return s * vert * streak * SX.storm.x;
+}
+// low, fast, ragged scud under the deck (fractus), drifting with the wind
+fn scud(dir: vec3f) -> f32 {
+  if (SX.storm.y <= 0.0 || dir.y < 0.015) { return 0.0; }
+  let h = 0.38 - F.atmo.y;
+  let t = h / dir.y;
+  let wd = F.windP[0].xy;
+  let q = dir.xz * t + F.camPos.xz * 0.001 - vec2f(wd.x, wd.y) * F.windP[0].z * 0.0011 * F.camPos.w;
+  // stretched along the wind
+  let r = vec2f(dot(q, wd), dot(q, vec2f(-wd.y, wd.x))) * vec2f(0.9, 2.2);
+  let n = fbm2(r * 1.4, 5);
+  let a = smoothstep(0.02, 0.32, n + 0.25 * gnoise(r * 0.25) - 0.05);
+  return a * exp(-t / 9.0) * smoothstep(0.015, 0.06, dir.y) * SX.storm.y;
+}
+`;

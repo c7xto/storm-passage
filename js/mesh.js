@@ -53,7 +53,9 @@ fn animate(pos: vec3f) -> vec3f {
     if (M.s.x < 1.5) { p.z += b; } else { p.y += b; }
   } else if (M.s.x > 2.5) {
     let s = clamp(abs(p.z) / (0.5 * L), 0.0, 1.0);
-    p.y += sin(M.s.y) * M.s.z * 0.5 * L * s * s;
+    let fold = clamp(M.s.x - 3.0, 0.0, 1.0);          // 3.0 = wings spread, 4.0 = folded (sitting on the water)
+    p.y += sin(M.s.y) * M.s.z * 0.5 * L * s * s - fold * 0.07 * L * s;
+    p.z *= 1.0 - 0.7 * fold * s;
   }
   return p;
 }
@@ -129,15 +131,39 @@ fn hue(c: vec3f) -> vec2f {   // (hue 0..1, saturation)
   return vec2f(fract(h / 6.0), d / max(mx, 1e-5));
 }
 
+// Low cloud and mist clinging to the hills: ragged cloud base in storm weather (hill tops vanish into it),
+// patchy valley mist at dawn and dusk (hill tops stand clear). [swarm:coast]
+fn hillMist(wp: vec3f, dist: f32) -> f32 {
+  let storm = F.storm.x;
+  let dawn = (1.0 - smoothstep(0.03, 0.2, F.sunDir.y)) * smoothstep(-0.16, -0.02, F.sunDir.y) * (1.0 - storm) * 0.6;
+  let wnd = F.camPos.w * 0.6;
+  let nn = gnoise(wp.xz * 0.0017 + vec2f(wnd * 0.0011, 3.1)) * 0.6 + gnoise(wp.xz * 0.0063 + vec2f(1.7, wnd * 0.0023)) * 0.4;
+  let cb = mix(260.0, 95.0, storm) + nn * 70.0;
+  // a deep soft band: lower slopes clear, the cloud thickens upward and hides the tops (no hard edge)
+  let cloud = smoothstep(cb - 140.0, cb + 60.0, wp.y) * storm;
+  let top = 70.0 + nn * 45.0;
+  let valley = (1.0 - smoothstep(top - 25.0, top + 45.0, wp.y)) * dawn * smoothstep(-0.55, 0.15, nn);
+  let dens = max(cloud, valley);
+  return clamp(dens * (1.0 - exp(-dist * 0.00085 * (0.6 + 0.8 * dens))), 0.0, 0.985);
+}
+// colour of that mist: the cloud-lit sky right behind the hill (env cube incl. the cloud deck), so a hidden
+// hilltop melts into the sky instead of standing as a pale wall with a hard edge
+fn hillMistCol(rd: vec3f, fogCol: vec3f) -> vec3f {
+  let sk = textureSampleLevel(envCube, sampC, normalize(vec3f(rd.x, max(rd.y, 0.004), rd.z)), 3.0).rgb;
+  return mix(fogCol, sk, smoothstep(0.0, 0.03, rd.y) * 0.4 + 0.6);
+}
+
 @fragment fn fs(in: VO, @builtin(front_facing) ff: bool) -> @location(0) vec4f {
   var N = normalize(in.n);
   if (!ff) { N = -N; }
+  let Ng = N;                                          // geometric normal (before the normal map)
   let dist = length(in.rel);
   let V = -in.rel / dist;
   let L = F.sunDir.xyz;
   var albedo = in.col;
   var rough = clamp(in.rm.x, 0.06, 1.0);
   var metal = in.rm.y;
+  var paintK = 0.0;                                    // how much of the texel is repainted livery
   if (M.r.x > 0.5) {
     let b = textureSample(texBase, sampT, in.uv).rgb;
     let mr = textureSample(texMR, sampT, in.uv);
@@ -145,16 +171,29 @@ fn hue(c: vec3f) -> vec2f {   // (hue 0..1, saturation)
     if (M.r.y > 0.5) {
       // repaint the orange livery: dark hull below the deck, white-grey above it
       let hs = hue(pow(b, vec3f(1.0 / 2.2)));
-      let orange = smoothstep(0.07, 0.24, hs.y) * (1.0 - smoothstep(0.11, 0.15, hs.x)) * smoothstep(-0.03, 0.01, hs.x + select(0.0, 1.0, hs.x > 0.9));
+      var orange = smoothstep(0.07, 0.24, hs.y) * (1.0 - smoothstep(0.11, 0.15, hs.x)) * smoothstep(-0.03, 0.01, hs.x + select(0.0, 1.0, hs.x > 0.9));
       let lum = dot(b, vec3f(0.2126, 0.7152, 0.0722));
+      // the baked atlas carries big dark smudges: keep only its fine detail (ratio to a 16x blurred mip)
+      let dimT = vec2f(textureDimensions(texBase));
+      let lod0 = log2(max(max(length(dpdx(in.uv * dimT)), length(dpdy(in.uv * dimT))), 1.0));
+      let bB = textureSampleLevel(texBase, sampT, in.uv, lod0 + 4.0).rgb;
+      let lumB = dot(bB, vec3f(0.2126, 0.7152, 0.0722));
+      // stray grey/dark texels inside the livery (bake noise) are repainted too
+      let hsB = hue(pow(textureSampleLevel(texBase, sampT, in.uv, lod0 + 2.0).rgb, vec3f(1.0 / 2.2)));
+      let orangeB = smoothstep(0.1, 0.3, hsB.y) * (1.0 - smoothstep(0.11, 0.15, hsB.x)) * smoothstep(-0.03, 0.01, hsB.x + select(0.0, 1.0, hsB.x > 0.9));
       let hull = 1.0 - smoothstep(M.r.z - 0.01, M.r.z + 0.01, in.lp.y);
+      // below the deck line the bake's white smears are repainted with the hull colour as well
+      orange = max(max(orange, orangeB * smoothstep(0.03, 0.12, lum)), hull * smoothstep(0.15, 0.35, lumB) * (1.0 - smoothstep(0.5, 0.8, abs(N.y))));
+      paintK = orange;
+      let det = mix(1.0, clamp(lum / max(lumB, 0.02), 0.75, 1.25), 0.7);
       let boot = 1.0 - smoothstep(-0.02, 0.0, in.lp.y + M.r.w);
-      var paint = mix(vec3f(0.62, 0.64, 0.66) * (0.6 + 1.6 * lum), vec3f(0.035, 0.04, 0.045) * (0.7 + 2.0 * lum), hull);
+      var paint = mix(vec3f(0.60, 0.62, 0.64) * det, vec3f(0.035, 0.04, 0.045) * 1.15 * det, hull);
       paint = mix(paint, vec3f(0.30, 0.04, 0.03), boot * hull);
       tb = mix(b, paint, orange);
     }
     albedo *= tb;
-    rough *= mr.g;
+    // the bake's roughness is blotchy: repainted areas get an even semi-gloss marine paint
+    rough *= mix(mr.g, 0.5, paintK);
     metal *= mr.b;
     // normal map with a derivative-based tangent frame (no tangents stored)
     let tn = textureSample(texNrm, sampT, in.uv).xyz * 2.0 - 1.0;
@@ -167,26 +206,154 @@ fn hue(c: vec3f) -> vec2f {   // (hue 0..1, saturation)
     N = normalize(T * inv * tn.x + B * inv * tn.y + N * tn.z);
   }
   rough = clamp(rough, 0.06, 1.0);
+  if (M.p.x > 0.5 && M.r.y > 0.5) {
+    // ---- working-ship weathering and wetness (model space: metres, bow +x, waterline y = 0) ----
+    let R3 = mat3x3f(M.rot[0].xyz, M.rot[1].xyz, M.rot[2].xyz);
+    let nL = normalize(transpose(R3) * Ng);
+    let lp = in.lp;
+    let hl = max(F.shipP2.x, 1.0);
+    let deck = M.r.z;
+    let fu = clamp(lp.x / hl, -1.0, 1.0);                          // -1 stern .. 1 bow
+    let side = 1.0 - smoothstep(0.35, 0.7, abs(nL.y));             // vertical faces
+    let hullZ = 1.0 - smoothstep(deck - 0.05, deck + 0.05, lp.y);
+    let a = select(lp.z, lp.x, abs(nL.z) > abs(nL.x));             // horizontal coordinate along the face
+    let pxw = max(length(fwidth(lp)), 1e-4);                       // metres per pixel
+    let nearK = 1.0 - smoothstep(0.03, 0.1, pxw);                  // fine detail fades out before it aliases
+    let Tx = normalize(M.rot[0].xyz);
+    // plating: shell plates dish in between the frames ("hungry horse"), strake seams and butt welds
+    let plate = side * hullZ * step(0.3, abs(nL.z)) * (1.0 - smoothstep(0.02, 0.06, pxw));
+    N = normalize(N + Tx * (0.035 * sin(6.2832 * lp.x / 0.65) * plate));
+    let sv = (lp.y - 0.9) / 2.3;
+    let dS = abs(fract(sv + 0.5) - 0.5) * 2.3;
+    let dB = abs(fract((lp.x + floor(sv) * 3.1) / 6.2 + 0.5) - 0.5) * 6.2;
+    let seam = (1.0 - smoothstep(0.012, 0.012 + 1.5 * pxw, min(dS, dB))) * plate;
+    albedo *= 1.0 - 0.3 * seam;
+    // big, faint tone variation: touched-up and faded paint
+    albedo *= 0.93 + 0.14 * smoothstep(-0.5, 0.5, gnoise(lp.xy * vec2f(0.11, 0.23) + lp.z * 0.07));
+    // rust: streaks bleeding from the scuppers under the deck edge, the hawse pipes, deck edges and
+    // window frames of the house; heavier and browner where they start
+    let below = deck - lp.y;
+    let cell = floor(a / 4.6);
+    let rs = h22(vec2f(cell, 3.0 + sign(lp.z) + sign(lp.x) * 2.0));
+    let cx = (cell + 0.2 + 0.6 * rs.x) * 4.6;
+    let wob = 0.04 * gnoise(vec2f(lp.y * 3.0, cell * 1.7));
+    let wS = 0.1 + 0.14 * rs.y + 0.04 * max(below, 0.0);
+    let scup = (1.0 - smoothstep(0.0, wS, abs(a - cx + wob))) * smoothstep(0.1, 0.35, below)
+             * exp(-max(below - 0.3, 0.0) / (0.8 + 3.0 * rs.x * rs.y)) * (0.4 + 0.6 * rs.y);
+    let haw = (1.0 - smoothstep(0.25, 0.45 + 0.06 * max(deck - 1.2 - lp.y, 0.0), abs(lp.x - 0.84 * hl + wob)))
+            * smoothstep(0.0, 0.3, deck - 1.2 - lp.y) * exp(-max(deck - 1.2 - lp.y, 0.0) / 2.6) * step(0.3, abs(nL.z));
+    let fine = smoothstep(0.22, 0.6, gnoise(vec2f(a * 3.3, lp.y * 0.12 + cell)) + 0.25 * nearK * gnoise(vec2f(a * 9.0, lp.y * 0.4)))
+             * (1.0 - smoothstep(0.04, 0.15, pxw));
+    let tier = fract((lp.y - deck) / 2.7) * 2.7;                    // distance under the deck level above (house)
+    let edgeS = fine * mix(exp(-max(below, 0.0) / 1.3) * step(0.0, below), exp(-(2.7 - tier) / 0.9) * 0.6, 1.0 - hullZ);
+    var rust = clamp(max(max(scup, haw), edgeS * 0.7), 0.0, 1.0) * side;
+    // fender scuffs: supply vessels lie alongside rigs and quays; long horizontal scrapes through the
+    // hull paint between the waterline and the deck edge, primer and rust showing
+    let scuffN = gnoise(vec2f(lp.x * 0.35, lp.y * 2.6 + sign(lp.z) * 5.0)) + 0.4 * gnoise(vec2f(lp.x * 1.3, lp.y * 7.0));
+    let scuff = smoothstep(0.32, 0.55, scuffN) * smoothstep(0.6, 1.2, lp.y) * (1.0 - smoothstep(deck - 0.6, deck - 0.2, lp.y))
+              * side * hullZ * (1.0 - smoothstep(0.06, 0.2, pxw));
+    rust = max(rust, scuff * 0.75);
+    // worn edges: high curvature from the vertex normals (screen-space), broken up by noise
+    let curv = length(fwidth(Ng)) / pxw;
+    let wear = smoothstep(4.0, 14.0, curv) * smoothstep(0.0, 0.4, gnoise(lp.xy * 4.0 + lp.z * 3.0) + 0.2) * nearK;
+    rust = max(rust, wear * 0.6);
+    let rustC = vec3f(0.15, 0.05, 0.017) * (0.7 + 0.6 * smoothstep(-0.4, 0.4, gnoise(lp.xy * 6.0)));
+    albedo = mix(albedo, rustC, rust * 0.9);
+    rough = mix(rough, 0.85, rust);
+    // salt: dried white bloom on the bow flare and in a band above the waterline; slime at the boot top
+    let flare = smoothstep(0.35, 0.95, fu) * hullZ * side;
+    let band = (1.0 - smoothstep(0.1, 1.0 + 0.8 * max(fu, 0.0), lp.y)) * smoothstep(-0.15, 0.1, lp.y) * side;
+    let saltN = smoothstep(-0.3, 0.6, gnoise(lp.xy * vec2f(0.8, 2.4) + vec2f(lp.z * 0.3, 0.0)));
+    albedo = mix(albedo, vec3f(0.2, 0.2, 0.19), clamp(flare * 0.28 + band * 0.35, 0.0, 1.0) * saltN);
+    let slime = (1.0 - smoothstep(0.0, 0.22, abs(lp.y - 0.05))) * side;
+    albedo = mix(albedo, vec3f(0.035, 0.045, 0.022), slime * 0.55 * (0.5 + 0.5 * saltN));
+    // superstructure grime: faint vertical soot and dirt runs
+    albedo *= 1.0 - 0.12 * (1.0 - hullZ) * side * smoothstep(-0.1, 0.5, gnoise(vec2f(a * 1.3, lp.y * 0.15 + 5.0)));
+    // ---- wetness (Lagarde-style: water film = darker, much smoother, fills fine bumps) ----
+    let up = Ng.y;
+    let rainW = clamp(F.storm.y * 1.3, 0.0, 1.0) * mix(0.25, 1.0, smoothstep(-0.4, 0.3, up));
+    let fwd = smoothstep(0.1, 0.6, nL.x);                          // faces looking forward (house front)
+    let spray = M.s.y * smoothstep(-0.2, 0.6, fu) * mix(1.0, fwd + 0.4 * side, 1.0 - hullZ)
+              * exp(-max(lp.y - deck, 0.0) / (3.0 + 9.0 * M.s.y));
+    let seaK = clamp(F.shipP2.w / 5.0 + F.windP[0].z / 18.0, 0.0, 1.0);
+    let bandW = seaK * (1.0 - smoothstep(0.2, 0.6 + 0.004 * F.windP[0].z * F.windP[0].z + 0.6 * max(fu, 0.0), lp.y)) * side;
+    let wet = clamp(max(max(rainW, spray), bandW), 0.0, 1.0);
+    let flatK = smoothstep(0.6, 0.9, up);
+    let rv = gnoise(vec2f(a * 6.0, lp.y * 0.8 + F.camPos.w * 1.3)) + 0.5 * gnoise(vec2f(a * 13.0, lp.y * 0.3 + F.camPos.w * 0.9));
+    let rivul = smoothstep(0.3, 0.6, rv) * side * wet * nearK;
+    let puddle = smoothstep(0.05, 0.35, gnoise(lp.xz * 0.4) + 0.3 * gnoise(lp.xz * 1.7)) * flatK * wet;
+    albedo *= mix(1.0, mix(0.8, 0.55, rust), wet) * (1.0 - 0.15 * rivul);
+    rough = mix(rough, mix(0.2, 0.1, flatK), wet);
+    rough = mix(rough, 0.04, max(rivul, puddle));
+    N = normalize(mix(N, Ng, max(0.5 * wet, puddle)));
+    metal *= 1.0 - 0.5 * wet;
+  }
   if (M.p.y > 1.5) {
-    // island terrain: wet rock at the waterline, sand on gentle shores, forest on slopes, rock on steep faces
+    // island terrain: tide-line bands, slope-based rock / scree / forest / heather, strata, wet and dry beach
     let wp = in.rel + F.camPos.xyz;
+    let fwm = length(fwidth(wp.xz));                          // metres per pixel
     let n = rockNoise(wp);
-    var rock = vec3f(0.11, 0.105, 0.09) * (0.6 + 0.8 * smoothstep(-0.6, 0.8, n));
+    let clr = in.col.b;                                       // 1 = cleared round the lighthouse
+    let slope = 1.0 - N.y;
+    let bv = 1.0 - smoothstep(1.2, 6.0, fwm);                 // band detail fades into the average colour with distance
+    // rock bump from the noise gradient (screen derivatives, no extra noise taps)
+    let sx = dpdx(wp); let sy = dpdy(wp);
+    let bR1 = cross(sy, N); let bR2 = cross(N, sx);
+    let bDet = dot(sx, bR1);
+    let bGrad = sign(bDet) * (dpdx(n) * bR1 + dpdy(n) * bR2);
+    // strata: tilted bands across the faces, broken up by noise; vertical wet streaks below ledges
+    let st = wp.y * 0.5 + wp.x * 0.06 + wp.z * 0.045 + n * 1.5;
+    let band = 0.5 + 0.5 * sin(st * 6.2832) * (0.6 + 0.4 * sin(st * 2.3 + 1.1));
+    let streak = smoothstep(0.1, 0.5, gnoise(vec2f(wp.x * 0.7 + wp.z * 0.55, wp.y * 0.045)));
+    var rock = vec3f(0.115, 0.11, 0.100) * (0.6 + 0.8 * smoothstep(-0.6, 0.8, n));
+    rock *= mix(1.0, 0.72 + 0.5 * band, smoothstep(0.25, 0.6, slope));
+    rock *= mix(1.0, 0.6, streak * smoothstep(0.4, 0.75, slope) * 0.8);
     rock = mix(rock, vec3f(0.05, 0.06, 0.03), smoothstep(0.35, 0.6, N.y + n * 0.1) * 0.7);   // moss and scrub on ledges
     let canopy = gnoise(wp.xz * 0.09) * 0.6 + gnoise(wp.xz * 0.31 + vec2f(5.1, 2.7)) * 0.4;
     let patchN = gnoise(wp.xz * 0.004 + vec2f(1.7, 9.2));
     var forest = mix(vec3f(0.022, 0.04, 0.014), vec3f(0.06, 0.075, 0.025), smoothstep(-0.4, 0.6, patchN));
     forest *= 0.55 + 0.75 * smoothstep(-0.5, 0.7, canopy);
-    let grassy = mix(vec3f(0.09, 0.1, 0.04), vec3f(0.16, 0.14, 0.07), smoothstep(-0.3, 0.7, patchN));
-    let sand = vec3f(0.46, 0.40, 0.29) * (0.85 + 0.2 * n);
+    var grassy = mix(vec3f(0.09, 0.1, 0.04), vec3f(0.16, 0.14, 0.07), smoothstep(-0.3, 0.7, patchN));
+    let heath = mix(vec3f(0.075, 0.056, 0.03), vec3f(0.05, 0.034, 0.034), smoothstep(-0.2, 0.5, gnoise(wp.xz * 0.011 + vec2f(8.0, 2.0))));
+    grassy = mix(grassy, heath, smoothstep(-0.1, 0.45, patchN) * smoothstep(90.0, 160.0, wp.y));   // heather moor higher up
     let up = N.y;
-    let veg = smoothstep(0.5, 0.72, up + n * 0.08) * (1.0 - smoothstep(220.0, 420.0, wp.y + n * 40.0));
+    let tw = wp.y + n * 0.6;
+    var veg = smoothstep(0.5, 0.72, up + n * 0.08) * (1.0 - smoothstep(220.0, 420.0, wp.y + n * 40.0));
+    veg *= smoothstep(2.2, 4.6, wp.y + n * 1.2) * (1.0 - clr);                                   // nothing grows in the splash zone
     var t = mix(rock, mix(forest, grassy, smoothstep(140.0, 260.0, wp.y + n * 30.0)), veg);
+    t = mix(t, grassy * 0.8, clr * (1.0 - smoothstep(0.7, 0.95, slope)));                         // lighthouse grounds: short grass
+    // scree: coarse pale talus on the middle slopes and below the cliffs
+    let scree = smoothstep(0.26, 0.42, slope) * (1.0 - smoothstep(0.5, 0.64, slope)) * (1.0 - smoothstep(160.0, 330.0, wp.y)) * (1.0 - veg * 0.9);
+    t = mix(t, vec3f(0.17, 0.16, 0.145) * (0.6 + 0.8 * smoothstep(-0.3, 0.6, gnoise(wp.xz * 2.3 + wp.y * 0.4))), scree * 0.75);
+    // tide line on rock: kelp, dark wet rock, pale barnacles, black splash-zone lichen, orange lichen patches
+    let kelp = 1.0 - smoothstep(-0.3, 0.55, tw);
+    let wetB = 1.0 - smoothstep(1.0, 2.1, tw);
+    let barn = smoothstep(1.0, 1.7, tw) * (1.0 - smoothstep(2.7, 3.9, tw)) * smoothstep(-0.5, 0.2, gnoise(wp.xz * 1.9 + wp.y * 1.1));
+    let spl = smoothstep(2.6, 3.6, tw) * (1.0 - smoothstep(6.5, 9.0, tw));
+    let orng = smoothstep(7.0, 9.0, tw) * (1.0 - smoothstep(16.0, 24.0, tw)) * smoothstep(0.25, 0.6, gnoise(wp.xz * 0.5 + wp.y * 0.3)) * smoothstep(0.2, 0.5, slope);
+    var tide = mix(rock, vec3f(0.03, 0.028, 0.02), wetB * 0.9);                 // wet dark rock
+    tide = mix(tide, vec3f(0.19, 0.185, 0.17), barn * 0.85);                    // barnacles
+    tide = mix(tide, vec3f(0.028, 0.03, 0.028), spl * 0.8);                     // black lichen
+    tide = mix(tide, vec3f(0.2, 0.09, 0.02), orng * 0.55);                      // orange lichen
+    tide = mix(tide, vec3f(0.035, 0.03, 0.012), kelp);                          // brown kelp and wrack
+    let tideM = (1.0 - smoothstep(9.0, 14.0, wp.y)) * mix(0.4, 1.0, bv);
+    t = mix(t, tide, tideM * (1.0 - smoothstep(0.78, 0.92, up) * 0.0));
+    // beach: pale dry sand above, dark glossy wet sand below, a wrack line between
+    let sandN = 0.85 + 0.2 * n;
+    let wetS = 1.0 - smoothstep(0.9, 1.7, tw);
+    let wrack = (1.0 - smoothstep(0.0, 0.35, abs(tw - 1.7))) * smoothstep(-0.3, 0.4, gnoise(wp.xz * 0.8));
+    var sand = vec3f(0.38, 0.35, 0.28) * sandN;
+    sand = mix(sand, vec3f(0.12, 0.105, 0.085) * sandN, wetS);
+    sand = mix(sand, vec3f(0.03, 0.025, 0.012), wrack * 0.8);
     let beach = (1.0 - smoothstep(2.5, 7.0, wp.y + n * 2.5)) * smoothstep(0.8, 0.93, up);
     t = mix(t, sand, beach);
-    t *= mix(0.45, 1.0, smoothstep(-0.5, 1.8, wp.y));       // wet, dark at the waterline
+    t *= mix(0.6, 1.0, smoothstep(-0.5, 1.2, wp.y));
     albedo = t;
     rough = mix(0.95, 0.5, 1.0 - smoothstep(-0.5, 1.2, wp.y));
+    rough = mix(rough, 0.28, max(wetB * 0.8, kelp) * (1.0 - veg) * tideM * mix(0.4, 1.0, 1.0 - beach) + wetS * beach * 0.7);
+    // rock surface bump (not on soft ground, fading with distance)
+    let bump = (1.0 - veg) * (1.0 - beach) * (1.0 - clr) * (1.0 - smoothstep(2.0, 14.0, fwm)) * smoothstep(0.3, 0.6, slope);
+    N = normalize(abs(bDet) * N - 0.6 * bump * bGrad);
     // tree crowns: big crowns with smaller ones between, each lit as a dome, dark gaps, colour per tree.
     // Fades to the average look once a crown is smaller than a few pixels.
     let wood = veg * (1.0 - smoothstep(150.0, 260.0, wp.y + n * 30.0)) * (1.0 - beach) * smoothstep(3.0, 9.0, wp.y);
@@ -225,6 +392,18 @@ fn hue(c: vec3f) -> vec2f {   // (hue 0..1, saturation)
     albedo *= mix(0.55, 1.0, smoothstep(0.0, 6.0, wp.y));
     rough = 0.9;
   }
+  var emis = vec3f(0.0);
+  if (M.p.y > 1.5 && in.uv.x > 0.5) {
+    // lighthouse tower and keeper's house: painted by vertex colour; the lantern glass glows when the lamp is lit
+    albedo = in.col; rough = 0.6; metal = 0.0;
+    N = select(normalize(in.n), -normalize(in.n), !ff);
+    if (in.uv.x > 1.5) {
+      let on = max(smoothstep(0.0, 0.5, F.night.x), 0.55 * F.storm.x);
+      emis = vec3f(1.0, 0.8, 0.45) * 30.0 * on;
+      albedo = vec3f(0.03, 0.03, 0.03) + emis * 0.0;
+      rough = 0.15;
+    }
+  }
   let NdL = max(dot(N, L), 0.0);
   let NdV = max(dot(N, V), 1e-3);
   var sh = 1.0;
@@ -255,13 +434,22 @@ fn hue(c: vec3f) -> vec2f {   // (hue 0..1, saturation)
   let a004 = min(rr.x * rr.x, exp2(-9.28 * NdV)) * rr.x + rr.y;
   let AB = vec2f(-1.04, 1.04) * a004 + rr.zw;
   let ambS = pref * (F0 * AB.x + AB.y) * mix(0.5, 1.0, ao);
-  var col = direct + ambD + ambS;
+  var col = direct + ambD + ambS + emis;
   // lightning: point light at the strike
   if (M.p.z > 0.0) {
     let dl = M.q.xyz - in.rel;
     let d2 = dot(dl, dl);
     let ld = dl * inverseSqrt(d2);
     col += albedo * max(dot(N, ld), 0.0) * M.p.z * vec3f(0.75, 0.82, 1.0) / (1.0 + d2 / (M.q.w * M.q.w));
+    if (M.p.x > 0.5) {
+      // glossy highlight of the deck lamp (and lightning) on the ship: shows on wet paint at night
+      let H2 = normalize(V + ld);
+      let nl2 = max(dot(N, ld), 0.0);
+      let dh = max(dot(N, H2), 0.0) * max(dot(N, H2), 0.0) * (a2 - 1.0) + 1.0;
+      let F2 = F0 + (1.0 - F0) * pow(1.0 - max(dot(V, H2), 0.0), 5.0);
+      let V2 = 0.25 / ((nl2 * (1.0 - k) + k) * (NdV * (1.0 - k) + k));
+      col += min(a2 / (PI * dh * dh), 400.0) * V2 * F2 * nl2 * PI * M.p.z * vec3f(0.75, 0.82, 1.0) / (1.0 + d2 / (M.q.w * M.q.w));
+    }
   }
   // aerial perspective + low sea mist (same as the ocean)
   let T = exp(-max(F.fogExt.rgb, vec3f(F.fogExt.w)) * dist);
@@ -270,8 +458,11 @@ fn hue(c: vec3f) -> vec2f {   // (hue 0..1, saturation)
   if (M.p.w > 0.0) {
     let wy = in.rel.y + F.camPos.y;
     let m = (1.0 - exp(-max(dist - 700.0, 0.0) * M.p.w * 0.001)) * exp(-max(wy, 0.0) / 140.0);
-    col = mix(col, fogCol * 1.05, clamp(m, 0.0, 0.96));
+    // in storm weather the island's low mist is rain-grey like the sky behind it, not pale horizon haze
+    let mc = select(fogCol * 1.05, mix(fogCol * 1.05, hillMistCol(-V, fogCol), F.storm.x), M.p.y > 0.5);
+    col = mix(col, mc, clamp(m, 0.0, 0.96));
   }
+  if (M.p.y > 0.5) { col = mix(col, hillMistCol(-V, fogCol), hillMist(in.rel + F.camPos.xyz, dist)); }
   return vec4f(col, 1.0);
 }
 
@@ -387,6 +578,7 @@ const TREE_FAR: f32 = 3200.0;
     let m = (1.0 - exp(-max(dist - 700.0, 0.0) * M.p.w * 0.001)) * exp(-max(wy, 0.0) / 140.0);
     col = mix(col, fogCol * 1.05, clamp(m, 0.0, 0.96));
   }
+  col = mix(col, hillMistCol(-V, fogCol), hillMist(in.rel + F.camPos.xyz, dist));
   return vec4f(col, a);
 }
 // ---- spray: soft lit sheets of droplets ----
@@ -403,8 +595,11 @@ struct PO {
   var R = normalize(F.camRight.xyz) * ps.w; var U = normalize(F.camUp.xyz) * ps.w;
   var hv = vec3f(pa.z, 0.0, pa.w);
   var base = ps.xyz;
-  let refl = pa.y > 19.5;
+  let refl = pa.y > 19.5 && pa.y < 29.5;
+  let isLamp = pa.y > 9.5 && pa.y < 29.5;
   if (refl) { R *= 0.3; U *= 2.5; hv = vec3f(0.0); }   // a light's reflection: a tall flickering streak
+  if (isLamp && !refl) { let wg = 1.0 + 2.2 * fract(pa.y); R *= wg; U *= wg; }   // halo grows in wet air
+  if (isLamp) { hv = vec3f(0.0); }
   if (dot(hv, hv) > 0.01) {
     // spindrift: a low streak along the wind
     let toCam = normalize(F.camPos.xyz - ps.xyz);
@@ -434,22 +629,59 @@ fn lightCol(i: f32) -> vec3f {
 @fragment fn fsSpray(in: PO) -> @location(0) vec4f {
   let r2 = dot(in.uv, in.uv);
   if (r2 > 1.0) { discard; }
-  if (in.a.y > 9.5) {
-    // ship lights (additive: alpha 0). 10+ = the lamp and its halo, 20+ = its reflection on the sea
+  if (in.a.y > 9.5 && in.a.y < 29.5) {
+    // ship lights (additive: alpha 0). 10+ = the lamp and its halo, 20+ = its reflection on the sea; the fraction = wet air
     let refl = in.a.y > 19.5;
-    let lc = lightCol(select(in.a.y - 10.0, in.a.y - 20.0, refl));
-    var g = exp(-r2 * 60.0) * 12.0 + exp(-r2 * 7.0) * 0.5;
+    let wet = fract(in.a.y);
+    let lc = lightCol(floor(in.a.y) - select(10.0, 20.0, refl));
+    let wg = 1.0 + 2.2 * wet;
+    // core, a glare that widens in wet air, and a faint veil (droplets scatter the lamp all around it)
+    var g = exp(-r2 * 60.0 * wg * wg) * 12.0 + exp(-r2 * 7.0) * (0.5 + 0.9 * wet) + wet * 0.22 * (1.0 - r2) * (1.0 - r2);
     if (refl) {
-      let fl = 0.5 + 0.5 * gnoise(vec2f(in.uv.y * 9.0 - F.camPos.w * 2.0, in.a.y));
-      g = exp(-in.uv.x * in.uv.x * 10.0) * (1.0 - abs(in.uv.y)) * fl * 0.9;
+      // the reflection in a rippled sea: broken into dashes, slope-jittered sideways, wider and more broken with wind
+      let t = F.camPos.w; let rough = clamp(F.windP[0].z / 20.0, 0.0, 1.0);
+      let yy = in.uv.y;
+      let xx = in.uv.x + gnoise(vec2f(yy * 7.0 - t * 1.5, in.a.y * 3.1)) * (0.15 + 0.6 * rough);
+      let n = 0.5 + 0.5 * (gnoise(vec2f(yy * 11.0 - t * 2.4, in.a.y)) * 0.6 + gnoise(vec2f(yy * 27.0 + t * 3.7, in.a.y * 1.7)) * 0.4);
+      let brk = mix(1.0, smoothstep(0.25, 0.75, n) * 1.7, 0.3 + 0.65 * rough);
+      g = exp(-xx * xx * (10.0 - 6.0 * rough * abs(yy))) * pow(1.0 - abs(yy), 1.2) * brk * 0.9;
     }
     return vec4f(lc * g * in.a.x * 3.0, 0.0);
+  }
+  if (in.a.y > 29.5) {
+    // funnel exhaust: a thin light-grey diesel haze, torn into wisps, lit by the sky and sun
+    let clump = gnoise(in.uv * 2.1 + in.a.y * 31.0) * 0.6 + gnoise(in.uv * 4.7 + in.a.y * 13.0) * 0.4;
+    let a = in.a.x * (1.0 - r2) * (1.0 - r2) * smoothstep(-0.25, 0.55, clump);
+    if (a < 0.003) { discard; }
+    let dist0 = length(in.rel);
+    let V0 = -in.rel / dist0;
+    let sunE0 = smoothstep(-0.012, 0.006, F.sunDir.y) * sunIlluminance() * sunVis[0];
+    let amb1 = textureSampleLevel(envCube, sampC, vec3f(0.0, 1.0, 0.0), ENV_MAXMIP).rgb;
+    var cs = vec3f(0.5, 0.49, 0.48) * (sunE0 * 0.35 / PI + amb1 * 1.3);
+    // a thin haze mostly passes and scatters the light behind it: never darker than a light veil over the sky
+    let bgS = textureSampleLevel(envCube, sampC, -V0, 3.0).rgb;
+    cs = mix(cs, bgS * 0.97, 0.55);
+    let Ts = exp(-max(F.fogExt.rgb, vec3f(F.fogExt.w)) * dist0);
+    cs = cs * Ts + skyAtmo(normalize(vec3f(-V0.x, 0.002, -V0.z))) * (1.0 - Ts);
+    return vec4f(cs * a, a);
   }
   let dist = length(in.rel);
   let V = -in.rel / dist;
   let L = F.sunDir.xyz;
   let sunE = smoothstep(-0.012, 0.006, F.sunDir.y) * sunIlluminance() * sunVis[0];
   let amb0 = textureSampleLevel(envCube, sampC, vec3f(0.0, 1.0, 0.0), ENV_MAXMIP).rgb;
+  // [swarm:motion] spume: a clump of white water (slam sheets, green water, prop churn), soft broken edge
+  if (in.a.y > 3.95) {
+    let cl = gnoise(in.uv * 1.7 + in.a.y * 31.0) * 0.55 + gnoise(in.uv * 4.3 + in.a.y * 13.0) * 0.45;
+    let spa = in.a.x * (1.0 - smoothstep(0.35, 1.0, r2)) * smoothstep(-0.55, 0.35, cl - r2 * 0.6);
+    if (spa < 0.01) { discard; }
+    let dists = length(in.rel);
+    let Vs = -in.rel / dists;
+    var cs = vec3f(0.94, 0.97, 0.98) * (sunE * (0.55 + 1.2 * pow(max(dot(L, -Vs), 0.0), 6.0)) / PI + amb0 * 1.9) * (0.8 + 0.25 * cl);
+    let Ts = exp(-max(F.fogExt.rgb, vec3f(F.fogExt.w)) * dists);
+    cs = cs * Ts + skyAtmo(normalize(vec3f(-Vs.x, 0.002, -Vs.z))) * (1.0 - Ts);
+    return vec4f(cs * spa, spa);
+  }
   if (in.a.y > 1.95) {
     // a water drop: a small hard bead, bright against the sky, glinting towards the sun
     let ad = in.a.x * (1.0 - smoothstep(0.45, 1.0, r2));

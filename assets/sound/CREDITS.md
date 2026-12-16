@@ -16,3 +16,4 @@ Each file is a trimmed excerpt (max 40 s), mono, Ogg Opus 96 kbps, loudness-norm
 | engine.ogg | Boat lower deck in rearward (Royan ferry) | https://bigsoundbank.com/boat-lower-deck-in-rearward-s0696.html | 20-58 s |
 | slam.ogg | Cliff 1 (loudest wave impact) | https://bigsoundbank.com/cliff-1-s2570.html | 195.8-199.8 s |
 | surf.ogg | Cliff 2 (waves crash over the cliff) | https://bigsoundbank.com/cliff-2-s2572.html | 60-98 s |
+| glass.ogg | Storm and rain on car windshield (rain on glass, used inside the bridge and for wiper sweeps) | https://bigsoundbank.com/storm-and-rain-on-car-windshield-s1296.html | 16-52 s |
