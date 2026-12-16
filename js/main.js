@@ -481,7 +481,7 @@ async function main() {
     { binding: 0, resource: { buffer: frameUBO } }, { binding: 1, resource: transView }, { binding: 2, resource: skyView },
     { binding: 3, resource: sampClamp }, { binding: 4, resource: envCubeView }, { binding: 5, resource: { buffer: sunVisBuf } },
     { binding: 8, resource: { buffer: cliffs[0].ubo } }] });
-  const spray = makeSpray(3000);
+  const spray = makeSpray(6000);
   const sprayBuf = mkBuf(spray.data.byteLength, GU.VERTEX | GU.COPY_DST, 'spray');
   const sprayBG = device.createBindGroup({ layout: sprayPipe.getBindGroupLayout(0), entries: [
     { binding: 0, resource: { buffer: frameUBO } }, { binding: 1, resource: transView }, { binding: 2, resource: skyView },
@@ -1175,7 +1175,7 @@ async function main() {
     f[116] = P.storm || 0; f[117] = P.rain || 0; f[118] = P.visibility || 20000; f[119] = time;
     const sa2 = shipAxes();
     f[120] = S.x; f[121] = S.z; f[122] = sa2.fx; f[123] = sa2.fz;
-    f[124] = ship ? shipLen() * 0.5 : 0; f[125] = ship ? shipBeam() * 0.5 : 0; f[126] = S.heave; f[127] = 0;
+    f[124] = ship ? shipLen() * 0.5 : 0; f[125] = ship ? shipBeam() * 0.5 : 0; f[126] = S.heave; f[127] = ship ? Math.abs(P.shipSpeed) : 0;
     device.queue.writeBuffer(frameUBO, 0, f);
   }
 

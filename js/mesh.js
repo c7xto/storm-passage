@@ -445,17 +445,28 @@ fn lightCol(i: f32) -> vec3f {
     }
     return vec4f(lc * g * in.a.x * 3.0, 0.0);
   }
-  let clump = gnoise(in.uv * 2.3 + in.a.y * 40.0) * 0.6 + gnoise(in.uv * 5.1 + in.a.y * 17.0) * 0.4;
-  let a = in.a.x * (1.0 - r2) * (1.0 - r2) * smoothstep(-0.35, 0.45, clump);
-  if (a < 0.003) { discard; }
   let dist = length(in.rel);
   let V = -in.rel / dist;
   let L = F.sunDir.xyz;
   let sunE = smoothstep(-0.012, 0.006, F.sunDir.y) * sunIlluminance() * sunVis[0];
+  let amb0 = textureSampleLevel(envCube, sampC, vec3f(0.0, 1.0, 0.0), ENV_MAXMIP).rgb;
+  if (in.a.y > 1.95) {
+    // a water drop: a small hard bead, bright against the sky, glinting towards the sun
+    let ad = in.a.x * (1.0 - smoothstep(0.45, 1.0, r2));
+    if (ad < 0.01) { discard; }
+    let glint = 1.0 + 3.0 * step(0.86, fract(in.a.y * 37.0 + F.camPos.w * 2.3));
+    var cd = vec3f(0.92, 0.95, 1.0) * (sunE * (0.35 + 2.2 * pow(max(dot(L, -V), 0.0), 8.0)) * glint / PI + amb0 * 1.6);
+    let Td = exp(-max(F.fogExt.rgb, vec3f(F.fogExt.w)) * dist);
+    cd = cd * Td + skyAtmo(normalize(vec3f(-V.x, 0.002, -V.z))) * (1.0 - Td);
+    return vec4f(cd * ad, ad);
+  }
+  // mist and spindrift: soft sheets, gently broken up (no dark holes)
+  let clump = gnoise(in.uv * 2.3 + in.a.y * 40.0) * 0.6 + gnoise(in.uv * 5.1 + in.a.y * 17.0) * 0.4;
+  let a = in.a.x * (1.0 - r2) * (1.0 - r2) * smoothstep(-0.8, 0.5, clump);
+  if (a < 0.003) { discard; }
   // droplets scatter strongly forwards: bright when looking towards the sun
   let fwd = 0.25 + 1.6 * pow(max(dot(L, -V), 0.0), 6.0);
-  let amb = textureSampleLevel(envCube, sampC, vec3f(0.0, 1.0, 0.0), ENV_MAXMIP).rgb;
-  var col = vec3f(0.9) * (sunE * fwd / PI * 0.8 + amb * 1.3);
+  var col = vec3f(0.93, 0.95, 0.98) * (sunE * fwd / PI * 0.8 + amb0 * 1.7);
   let T = exp(-max(F.fogExt.rgb, vec3f(F.fogExt.w)) * dist);
   let fogCol = skyAtmo(normalize(vec3f(-V.x, 0.002, -V.z)));
   col = col * T + fogCol * (1.0 - T);

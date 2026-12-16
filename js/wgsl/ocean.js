@@ -250,9 +250,9 @@ fn slab(o: vec3f, d: vec3f, lo: vec3f, hi: vec3f) -> f32 {
   let tf = min(min(max(t0.x, t1.x), max(t0.y, t1.y)), max(t0.z, t1.z));
   return max(tf - tn, 0.0);
 }
-fn shipShade(xz: vec2f) -> vec2f {
+fn shipShade(xz: vec2f) -> vec4f {
   let hl = F.shipP2.x; let hb = F.shipP2.y;
-  if (hl <= 0.0) { return vec2f(1.0, 0.0); }
+  if (hl <= 0.0) { return vec4f(1.0, 9.0, 0.0, 0.0); }
   let f = F.shipP.zw; let pp = vec2f(-f.y, f.x);
   let d = xz - F.shipP.xy;
   let o = vec3f(dot(d, f), 0.0, dot(d, pp));
@@ -263,13 +263,12 @@ fn shipShade(xz: vec2f) -> vec2f {
     thick = slab(o, ld, vec3f(-hl, 0.0, -hb * 0.95), vec3f(hl * 0.92, 4.5, hb * 0.95))
           + slab(o, ld, vec3f(hl * 0.2, 4.5, -hb * 0.85), vec3f(hl * 0.72, 15.0, hb * 0.85));
   }
-  // thin foam line where the sea slaps along the hull
-  // waterplane: full beam aft, narrowing to the stem over the forward third
+  // distance outside the waterplane (full beam aft, narrowing to the stem over the forward third);
+  // the white water along the hull is built from it in fs, in ship coordinates
   let fu = clamp((o.x - hl * 0.3) / (hl * 0.62), 0.0, 1.0);
   let halfB = hb * 0.9 * sqrt(max(1.0 - fu * fu, 0.0));
   let out = max(abs(o.z) - halfB, max(o.x - hl * 0.92, -o.x - hl * 0.97));
-  let band = (1.0 - smoothstep(0.0, 1.8, out)) * step(-0.3, out);
-  return vec2f(1.0 - 0.92 * smoothstep(0.0, 2.5, thick), band);
+  return vec4f(1.0 - 0.92 * smoothstep(0.0, 2.5, thick), out, o.x, o.z);
 }
 @fragment fn fs(in: VSOut) -> @location(0) vec4f {
   let xz = in.xz;
@@ -401,8 +400,22 @@ fn shipShade(xz: vec2f) -> vec2f {
   let wFresh = smoothstep(0.3, 0.95, clamp(wt.g * F.wake2.x * 1.8, 0.0, 1.0) * (0.4 + 1.1 * rag));
   let young = exp(-wt.b / 22.0);
   let trailFoam = smoothstep(0.7, 1.0, trail * (0.25 + 1.0 * rag)) * (0.05 + 0.32 * young);
-  cover = max(cover, wFresh * 1.3 + trailFoam);
-  cover = max(cover, shp.y * (0.25 + 0.6 * rag) * smoothstep(0.35, 0.7, rag + 0.25));
+  // fresh churn is never a solid sheet: finer noise opens dark gaps of green water in it
+  let n3 = textureSample(foamTex, sampR, xz * 0.19 + vec2f(0.13, 0.61)).b;
+  let churn = smoothstep(0.3, 0.7, n3 * 0.65 + rag * 0.5);
+  cover = max(cover, wFresh * (0.35 + 0.85 * churn) + trailFoam);
+  // broken white water along the hull: the bow wave piles it up at the stem, the flow drags it
+  // aft into streaks that thin and break up; little of it when the ship is stopped
+  {
+    let hl = F.shipP2.x; let spd = F.shipP2.w;
+    let fk = clamp((shp.z + hl) / (2.0 * hl), 0.0, 1.0);                 // 0 stern .. 1 bow
+    let wid = mix(0.7, 2.4, fk * fk) * (0.35 + 0.65 * min(spd / 6.0, 1.0)) + 0.4;
+    let near = (1.0 - smoothstep(0.0, wid, shp.y)) * step(-0.3, shp.y);
+    let flow = vec2f((shp.z + F.camPos.w * spd * 0.9) * 0.045, shp.w * 0.32);
+    let st = textureSample(foamTex, sampR, flow).r * 0.6 + textureSample(foamTex, sampR, flow * vec2f(2.7, 2.3) + vec2f(0.4, 0.1)).g * 0.4;
+    let brk = smoothstep(0.5, 0.78, st * 0.8 + rag * 0.35 + 0.15 * fk - 0.3 * shp.y / wid);
+    cover = max(cover, near * brk * mix(0.45, 0.95, fk) * (0.45 + 0.55 * min(spd / 4.0, 1.0)));
+  }
   // rain hitting the sea: tiny short-lived splash specks
   if (F.storm.y > 0.01) {
     let rs = textureSample(foamTex, sampR, xz * 0.7 + vec2f(F.storm.w * 0.37, F.storm.w * -0.29)).r;

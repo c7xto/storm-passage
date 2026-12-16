@@ -36,7 +36,7 @@ struct Frame {
   wake2:    vec4f,     // trail visibility, slick strength, aeration, wave height gain
   storm:    vec4f,     // storm 0..1, rain 0..1, visibility (m), time
   shipP:    vec4f,     // ship x, z, forward x, forward z
-  shipP2:   vec4f,     // half length, half beam, waterline height, -
+  shipP2:   vec4f,     // half length, half beam, waterline height, speed (m/s)
   night:    vec4f,     // night 0..1 (moonlit), -, -, -
 };
 `;
